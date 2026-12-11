@@ -242,8 +242,10 @@ func (h *genHandler) onStreamEnd(ctx context.Context, _ *callbacks.RunInfo,
 		output.Close()
 		return ctx
 	}
-	// GoSafe：panic 收进 async.PanicHandler（仓规：禁止裸 go func）。
-	async.GoSafe(func() {
+	// GoSafeWithContextLabeled：panic 收进 async.PanicHandler（仓规：禁止裸
+	// go func），且携带请求 ctx 与任务标签——panic 归因可按请求/任务聚合，
+	// 不再退化成裸栈（llm#264）。
+	async.GoSafeWithContextLabeled(ctx, "obsx.otelgen_stream", func(context.Context) {
 		defer output.Close()
 		h.drainAndFinish(st.span, output)
 	})

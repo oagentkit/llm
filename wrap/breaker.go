@@ -129,7 +129,9 @@ func (m *BreakerModel) Stream(ctx context.Context, input []*schema.Message, opts
 	}
 	// 结果回填覆盖整段流消费（与在飞闸同口径：流未读完 = 调用未结束）。
 	out, w := schema.Pipe[*schema.Message](1)
-	async.GoSafe(func() {
+	// GoSafeWithContextLabeled（llm#264）：流收场 goroutine 携带请求 ctx
+	// 与任务标签——panic 归因可按请求/任务聚合，不再退化成裸栈。
+	async.GoSafeWithContextLabeled(ctx, "wrap.breaker_stream", func(context.Context) {
 		for {
 			chunk, err := sr.Recv()
 			if err != nil {

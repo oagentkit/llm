@@ -358,7 +358,9 @@ func (h *TracingHandler) onStreamEnd(ctx context.Context, info *callbacks.RunInf
 	}
 	// 异步：eino 分发同步 + Stream() 在本时机返回后才交流给调用方——同步
 	// 排空会把真流式阻塞成批出（第九轮审计 C 级，与 llm.NewUsageHandler 同修）
-	async.GoSafe(func() {
+	// GoSafeWithContextLabeled（llm#264）：流收场 goroutine 携带请求 ctx
+	// 与任务标签——panic 归因可按请求/任务聚合，不再退化成裸栈。
+	async.GoSafeWithContextLabeled(ctx, "obsx.trace_stream", func(ctx context.Context) {
 		defer output.Close()
 		// 流式 end 要 output_preview/output_len（#168），这里需要 content：
 		// accumulateContent=true；只要 usage 的 DrainStreamUsage 走 false（#173）。

@@ -348,15 +348,17 @@ func (f *FitModel) Stream(ctx context.Context, input []*schema.Message, opts ...
 	if err != nil {
 		return nil, err
 	}
-	return f.observeUsage(sr, sent), nil
+	return f.observeUsage(ctx, sr, sent), nil
 }
 
 // observeUsage 流包装：携带 usage 的分片与本次实发 rune 数原子配对回灌
 // （eino-ext 流式恒 IncludeUsage，usage 尾帧物化为带 ResponseMeta 的 chunk）。
 // 消费方提前收流时透传关闭（Send 返回 closed 即消费者已 Close），防内层泄漏。
-func (f *FitModel) observeUsage(sr *schema.StreamReader[*schema.Message], sent int) *schema.StreamReader[*schema.Message] {
+func (f *FitModel) observeUsage(ctx context.Context, sr *schema.StreamReader[*schema.Message], sent int) *schema.StreamReader[*schema.Message] {
 	out, w := schema.Pipe[*schema.Message](1)
-	async.GoSafe(func() {
+	// GoSafeWithContextLabeled（llm#264）：流收场 goroutine 携带请求 ctx 与
+	// 任务标签——panic 归因可按请求/任务聚合，不再退化成裸栈。
+	async.GoSafeWithContextLabeled(ctx, "wrap.fit_stream", func(context.Context) {
 		for {
 			chunk, err := sr.Recv()
 			if err != nil {
