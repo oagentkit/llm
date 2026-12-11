@@ -42,6 +42,8 @@ import (
 	"time"
 
 	"github.com/oagentkit/textx/textutil"
+	"github.com/oekit/pkg/httpjson"
+	"github.com/oekit/pkg/mathx"
 )
 
 // Request 一次窄接口调用的请求。
@@ -126,6 +128,9 @@ type Chain struct {
 	attempts int
 	base     time.Duration
 	maxDelay time.Duration
+	// jitter 退避抖动器（单边向上）——曲线单源（llm#263）：本链与根包
+	// Client / 模型级限流退避装饰器共用同一条退避曲线。
+	jitter   mathx.Unstable
 	classify Classifier
 	count    TokenCounter
 }
@@ -146,6 +151,7 @@ func NewChain(opts ...ChainOption) *Chain {
 		attempts: 1,
 		base:     2 * time.Second,
 		maxDelay: 30 * time.Second,
+		jitter:   mathx.NewUnstable(DefaultChainJitterRatio),
 		classify: defaultClassifier,
 		breakers: NewBreakers(),
 	}
@@ -200,6 +206,10 @@ func WithRetries(n int) ChainOption {
 }
 
 // WithBackoff 重试退避：base 起倍，max 封顶。默认 2s / 30s。
+//
+// 曲线口径（llm#263 起与根包同源）：封顶档是**软上限**（在 [max, max·(1+抖动比))
+// 内抖动，不硬钳到同一毫秒——否则 429 群撞恰在退避最长、最该打散的档位复活）。
+// 限流失败（HTTP 429）走限流档：最小等待地板 + 服务端 Retry-After 建议采信。
 func WithBackoff(base, max time.Duration) ChainOption {
 	return func(c *Chain) {
 		if base > 0 {
@@ -208,6 +218,21 @@ func WithBackoff(base, max time.Duration) ChainOption {
 		if max > 0 {
 			c.maxDelay = max
 		}
+	}
+}
+
+// WithBackoffJitter 退避抖动比例（单边向上 [d, d(1+r))）：0 = 关抖动
+// （确定性曲线，测试与「逐拍可比」的消费场景用）。越界（<0 或 >1）时**不改**
+// 当前档位——保持缺省 DefaultChainJitterRatio（0.5，与根包 retryJitter 同比例，
+// 两条路径的退避行为须一致）。
+//
+// 单边向上而非对称：对称抖动会把退避压短成更密集的重试风暴。
+func WithBackoffJitter(ratio float64) ChainOption {
+	return func(c *Chain) {
+		if ratio < 0 || ratio > 1 {
+			return
+		}
+		c.jitter = mathx.NewUnstable(ratio)
 	}
 }
 
@@ -309,7 +334,12 @@ func (c *Chain) attempt(ctx context.Context, e chainEntry, req Request, gen uint
 	var lastErr error
 	var lastVerdict RetryVerdict
 	for i := range c.attempts {
-		out, err := e.c.Complete(ctx, req)
+		// 每轮物理调用换新 sink（llm#263）：本轮 429 的建议只在本轮失败后的
+		// 等待中可见，下一轮不再读到陈旧建议（与根包 generateRetry 同纪律）。
+		// 传输层未包 httpjson.RetryAfterTransport 时 sink 里恒无建议 ⇒ 回落
+		// 本地曲线，既有宿主零影响。
+		callCtx := httpjson.WithRetryAfterSink(ctx)
+		out, err := e.c.Complete(callCtx, req)
 		if err == nil {
 			c.breakers.Success(e.name, gen)
 			c.account(e.name, req, out)
@@ -342,12 +372,14 @@ func (c *Chain) attempt(ctx context.Context, e chainEntry, req Request, gen uint
 				c.breakers.Failure(ctx, e.name, gen)
 				return "", err
 			}
-			if !sleep(ctx, c.delay(i)) {
-				// 退避等待被 ctx 取消：失败已发生（非调用中取消），按一次
-				// 真实失败记账后原样上抛——与旧实现（循环内先报 Failure 再
-				// 睡）记账等价，只是收口到一次。
+			// 退避等待（曲线单源，llm#263）：与根包 Client / 模型级限流退避
+			// 装饰器同一条曲线——抖动 + 限流档地板 + 服务端 Retry-After 采信。
+			// 等待被 ctx 取消：失败已发生（非调用中取消），按一次真实失败
+			// 记账后原样上抛——与旧实现（循环内先报 Failure 再睡）记账等价，
+			// 只是收口到一次。
+			if werr := c.backoff(err).Wait(callCtx, i+1, err); werr != nil {
 				c.breakers.Failure(ctx, e.name, gen)
-				return "", ctx.Err()
+				return "", werr
 			}
 		}
 	}
@@ -395,39 +427,22 @@ func (c *Chain) usage(req Request, resp string) Usage {
 	}
 }
 
-// delay 第 i 次重试前的退避时长（指数，max 封顶）。
-func (c *Chain) delay(i int) time.Duration {
-	d := c.base
-	for range i {
-		d *= 2
-		if d >= c.maxDelay {
-			return c.maxDelay
-		}
+// backoff 本环重试的退避曲线（曲线单源，llm#263）：限流档地板取缺省
+// （min(5s, 封顶)），与根包曲线同口径；限流判定走本包的结构化通道
+// （IsRateLimitError）。
+func (c *Chain) backoff(err error) BackoffCurve {
+	return BackoffCurve{
+		Base:        c.base,
+		Ceil:        c.maxDelay,
+		MinDelay:    RateLimitFloor,
+		IsRateLimit: IsRateLimitError(err),
+		Jitter:      c.jitter,
 	}
-	if d > c.maxDelay {
-		return c.maxDelay
-	}
-	return d
 }
 
 // estimateTokens 无 usage 回传时的 token 估算——textutil.EstTokensCJK 单源
 // （与 eino 路径 client.go 的 estimateTokens 同源，两条路径口径一致）。
 func estimateTokens(s string) int { return textutil.EstTokensCJK(s) }
-
-// sleep 可被 ctx 打断的等待。
-func sleep(ctx context.Context, d time.Duration) bool {
-	if d <= 0 {
-		return true
-	}
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-t.C:
-		return true
-	}
-}
 
 // defaultClassifier 默认错误分类：除 ctx 取消/超时外都算可重试。
 func defaultClassifier(err error) bool {

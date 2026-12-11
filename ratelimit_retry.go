@@ -9,8 +9,10 @@
 // 本装饰器把「单模型 429 退避」补到模型面，与 breaker/限速装饰器同族、可挂
 // 包装链。分层关系：**装饰器管单模型退避，Resilient/FailoverModel 管跨模型
 // 切换**——429 在本层耗尽 attempts 后上抛，交上层降级链决策。退避曲线与
-// Client.generateRetry 同源（waitBackoffGap/backoffDelayJittered 单源实现），
-// Retry-After 单源复用 oekit/pkg/httpjson（传输层捕获 → sink → 取舍钳制）。
+// Client.generateRetry 同源——**曲线实现下沉在 port.BackoffCurve**（llm#263：
+// 不依赖 eino 的位置，根包两条路径与窄接口链 port.Chain 共用同一份），
+// Retry-After 单源复用 oekit/pkg/httpjson（传输层捕获 → sink → 取舍钳制），
+// 错误侧回落按 httpx.RetryAfterHint 的同一契约取（需 WithRetryAfterFallback 开启）。
 //
 // 装饰位指引：本装饰器应包在限速治理层**之外**——
 //
@@ -37,6 +39,7 @@ import (
 	"github.com/cloudwego/eino/components"
 	einomodel "github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
+	"github.com/oagentkit/llm/port"
 	"github.com/oekit/pkg/mathx"
 )
 
@@ -96,14 +99,53 @@ func WithRetryPredicate(fn func(error) bool) RateLimitRetryOption {
 	return func(c *rateLimitRetryConfig) { c.retryPredicate = fn }
 }
 
+// WithRetryMinDelay 限流档最小等待地板（llm#267）。
+//
+//   - d > 0：地板 = d（地板本身仍以封顶 ceil 收口——地板不得高于封顶）；
+//   - d <= 0：**关地板**（首拍即 Base，与 retry.Config{Delay, Exponential,
+//     JitterRatio} 的逐拍曲线一致）。
+//
+// 缺省（不传本选项）维持既有行为：地板 = min(5s, ceil)——存量调用的等待序列
+// 逐字节不变。地板本身是合理缺省（429 初撞不该 2s 就重撞），缺的是开关：
+// 只借判定面、曲线完全跟根包的自持退避消费方需要一个能关掉地板的入口
+// （WithRetryPredicate 只换「这次失败要不要再试」，不换曲线）。
+func WithRetryMinDelay(d time.Duration) RateLimitRetryOption {
+	return func(c *rateLimitRetryConfig) {
+		c.minDelaySet = true
+		if d > 0 {
+			c.minDelay = d
+			return
+		}
+		c.minDelay = 0
+	}
+}
+
+// WithRetryAfterFallback 开启**错误侧** Retry-After 回落（llm#267）：
+// ctx sink 无服务端建议时，改从本次失败包的错误链取建议（同一失败包带出的
+// 建议，语义同源——契约与 oekit/concurrency/retry/httpx.RetryAfterHint 一致）。
+//
+// 缺省**关闭**：存量调用的等待序列逐字节不变（开/关是显式选择，不是行为
+// 漂移）。需要开启的是**裸模型消费方**：不经 llm Client / 传输层包装时
+// sink 里根本没有建议（sink 由 httpjson.RetryAfterTransport 捕获写入），
+// 错误链才是建议的来处。
+func WithRetryAfterFallback(enable bool) RateLimitRetryOption {
+	return func(c *rateLimitRetryConfig) { c.retryAfterFallback = enable }
+}
+
 type rateLimitRetryConfig struct {
 	attempts   int
 	base, ceil time.Duration
 	// jitterRatio 初始 -1（哨兵：未设置）——显式 0（关抖动）不得被缺省覆盖。
-	jitterRatio    float64
-	onRetry        func(attempt int, lastErr error)
-	onExhausted    func(attempts int, lastErr error)
-	retryPredicate func(error) bool
+	jitterRatio float64
+	// minDelay 限流档最小等待地板；minDelaySet=false ⇒ 缺省地板
+	// （min(5s, ceil)，与既有曲线逐字等价）。minDelaySet=true 且 minDelay=0
+	// ⇒ 关地板（WithRetryMinDelay 的 d<=0 档）。
+	minDelay           time.Duration
+	minDelaySet        bool
+	retryAfterFallback bool
+	onRetry            func(attempt int, lastErr error)
+	onExhausted        func(attempts int, lastErr error)
+	retryPredicate     func(error) bool
 }
 
 func (c *rateLimitRetryConfig) fillDefaults() {
@@ -237,6 +279,32 @@ func (m *RateLimitRetryModel) Stream(ctx context.Context, input []*schema.Messag
 	})
 }
 
+// backoffCurve 装饰器的退避曲线（限流档固定）。
+//
+// 曲线实现下沉在 port.BackoffCurve（llm#263：不依赖 eino 的位置，根包 Client、
+// 本装饰器与窄接口链 port.Chain 共用同一份）——本方法只做组装。
+//
+// 地板：缺省 port.RateLimitFloor（曲线内部再以封顶 ceil 收口 = min(5s, ceil)，
+// 与搬家前逐字等价，存量等待序列不变）；WithRetryMinDelay 可换档或关地板
+// （llm#267）。
+//
+// 错误侧 Retry-After 回落：缺省关（存量序列逐字节不变），
+// WithRetryAfterFallback 显式开启——裸模型消费方的建议在错误链里，不在 sink 里。
+func (m *RateLimitRetryModel) backoffCurve() port.BackoffCurve {
+	minDelay := port.RateLimitFloor
+	if m.cfg.minDelaySet {
+		minDelay = m.cfg.minDelay
+	}
+	return port.BackoffCurve{
+		Base:                m.cfg.base,
+		Ceil:                m.cfg.ceil,
+		MinDelay:            minDelay,
+		IsRateLimit:         true,
+		Jitter:              m.jitter,
+		RetryAfterFromError: m.cfg.retryAfterFallback,
+	}
+}
+
 // retryRateLimitCall 退避重试骨架（Generate/Stream 共用，泛型收口两类返回值，
 // 成功拍直接返回真结果不重放）：attempt 1..attempts 执行 try；失败分类——
 // 非可重试（缺省谓词 = 限流判定）/ctx 取消立即上抛；可重试失败按同源退避曲线
@@ -260,7 +328,7 @@ func retryRateLimitCall[T any](ctx context.Context, m *RateLimitRetryModel, try 
 			// 首拍等待 = base（与 Client.generateRetry 的 0 基 attempt 曲线同源：
 			// waitBackoffGap 的 attempt 参数即 backoffDelay 的 1 基拍号）。
 			// attemptCtx 是上一轮物理调用的 sink——只采信本次失败产生的建议
-			if err := waitBackoffGap(attemptCtx, attempt-1, m.cfg.base, m.cfg.ceil, true, m.jitter); err != nil {
+			if err := m.backoffCurve().Wait(attemptCtx, attempt-1, lastErr); err != nil {
 				var zero T
 				return zero, err // ctx 取消原样上抛（不触发 OnRetry——没有发生重试）
 			}

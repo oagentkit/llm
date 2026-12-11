@@ -430,28 +430,24 @@ func waitRetryGap(ctx context.Context, attempt int, pol retryPolicy, hint RetryH
 // **本次失败那轮**的 sink（generateRetry/retryRateLimitCall 每轮物理调用前
 // 换新）——陈旧建议不得套用到下一次失败上。
 func waitBackoffGap(ctx context.Context, attempt int, base, ceil time.Duration, isRateLimit bool, jitter mathx.Unstable) error {
-	delay := backoffDelayJittered(attempt, base, ceil, isRateLimit, jitter)
-	// 服务端建议优先（合理性钳制：≤5min 或短于本地曲线才采信——长限流交降级链）。
-	// 只在本次失败确为限流时采信：sink 不随尝试清除，429 之后的 500 若也读
-	// sink，会对非限流错误白等陈旧的整段限流窗口（第六轮审计）；「不随尝试
-	// 清除」的另一半由调用方收口——每轮物理调用前换新 sink，429 之后的
-	// 「无 Retry-After 头的 429」同样不再采信上一轮的旧建议（llm#192）
-	if isRateLimit {
-		if after := RetryAfterFrom(ctx); after > 0 {
-			delay = SelectRetryDelay(delay, after)
-		}
-	}
-	// 计时器显式释放（llm#260）：time.After 的计时器在 ctx 先取消时仍 armed
-	// 到自然触发——取消路径上白挂一个最长 5 分钟的 timer（Retry-After 采信
-	// 上限），高并发 429 + 批量取消场景下计时器堆积不可见。NewTimer +
-	// defer Stop 让等待随返回即刻释放；等待时长语义逐字不变。
-	t := time.NewTimer(delay)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-t.C:
-		return nil
+	return backoffCurve(base, ceil, isRateLimit, jitter).Wait(ctx, attempt, nil)
+}
+
+// backoffCurve 根包退避曲线（薄组装，llm#263）：曲线实现已下沉到
+// port.BackoffCurve——**不依赖 eino 的位置**，根包两条路径（Client.generateRetry
+// 与模型级限流退避装饰器）与窄接口链 port.Chain 共用同一份实现，此前只有
+// 根包这一条路径有抖动与 Retry-After 采信（窄接口链带着自己的一份确定性
+// 倍增：并行任务共享窄接口链时 429 群在确定性时点上整队同步重撞）。
+//
+// 限流档地板取缺省 port.RateLimitFloor（曲线内部再以封顶 ceil 收口）——与
+// 搬家前的 min(5s, ceil) 逐字等价，存量等待序列不变。
+func backoffCurve(base, ceil time.Duration, isRateLimit bool, jitter mathx.Unstable) port.BackoffCurve {
+	return port.BackoffCurve{
+		Base:        base,
+		Ceil:        ceil,
+		MinDelay:    port.RateLimitFloor,
+		IsRateLimit: isRateLimit,
+		Jitter:      jitter,
 	}
 }
 
@@ -506,29 +502,21 @@ func backoffDelay(attempt int, base, ceil time.Duration, isRateLimit bool) time.
 	return backoffDelayJittered(attempt, base, ceil, isRateLimit, retryJitter)
 }
 
-// backoffDelayJittered 退避曲线唯一实现（llm#100 起抖动器可配）：与
+// backoffDelayJittered 退避曲线入口（llm#100 起抖动器可配）：与
 // backoffDelay 同曲线同语义，抖动器由调用方注入——模型级 RateLimitRetry
 // 装饰器用自己档位的抖动比例，Client/Resilient 继续用包级 retryJitter。
 //
-// 封顶档是**软上限**（llm#189）：计算退避 ≥ceil 的档位不再硬钳到 ceil，而在
-// [ceil, ceil×(1+ratio)) 内抖动。此前「先抖动后钳制」会把封顶档所有并发调用
-// 的等待削成同一毫秒——429 群撞恰在退避最长、最该打散的档位复活（限流窗口
-// 被反复续期），打散承诺在最需要处归零。未到 ceil 的档位仍硬钳 ceil（低档位
-// 抖动越过 ceil 的部分不放大上限）。
+// **曲线实现已下沉到 port.BackoffCurve**（llm#263：不依赖 eino 的位置，根包
+// 两条路径与窄接口链 port.Chain 共用同一份）——本函数只做组装转发。
+//
+// 曲线口径要点（实现见 port.BackoffCurve.Delay）：429 档下限 5s（地板本身
+// 仍封顶 ceil）；封顶档是**软上限**（llm#189）——计算退避 ≥ceil 的档位不再
+// 硬钳到 ceil，而在 [ceil, ceil×(1+ratio)) 内抖动。此前「先抖动后钳制」会把
+// 封顶档所有并发调用的等待削成同一毫秒——429 群撞恰在退避最长、最该打散的
+// 档位复活（限流窗口被反复续期），打散承诺在最需要处归零。未到 ceil 的档位
+// 仍硬钳 ceil（低档位抖动越过 ceil 的部分不放大上限）。
 func backoffDelayJittered(attempt int, base, ceil time.Duration, isRateLimit bool, jitter mathx.Unstable) time.Duration {
-	minDelay := base
-	if isRateLimit {
-		minDelay = min(5*time.Second, ceil)
-	}
-	delay := max(base*time.Duration(1<<uint(attempt-1)), minDelay)
-	// jitter 按当次 delay 幅度（base/2 基准在高 attempt 档抖动占比趋近于零，
-	// 打散效果失效——收口轮修）：单边向上 [delay, (1+ratio)·delay)，永不早于计算退避
-	if delay >= ceil {
-		// 封顶档：软上限 [ceil, ceil×(1+ratio))——等待永不早于计算退避（≥ceil），
-		// 并发调用在封顶档仍保持打散（llm#189）
-		return jitter.UpwardDuration(ceil)
-	}
-	return min(jitter.UpwardDuration(delay), ceil)
+	return backoffCurve(base, ceil, isRateLimit, jitter).Delay(attempt)
 }
 
 // GenerateJSON 生成并解析 JSON；解析失败把原始输出与错误回喂重试 1 次。

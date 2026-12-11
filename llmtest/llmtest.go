@@ -8,7 +8,9 @@ package llmtest
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"sync"
 	"time"
@@ -29,6 +31,19 @@ type Resp struct {
 	// ToolCalls 附带的工具调用（tool-calling 协议桩：adk planexecute 的
 	// plan/respond 工具调用形态）。
 	ToolCalls []schema.ToolCall
+	// Delay 本次调用先延迟再出结果（llm#259）。**零值 = 不延迟**——零值语义
+	// 与「不注入」同义，既有脚本零改动（与 errAt 同款零值陷阱的防护：零值
+	// 绝不携带额外副作用）。
+	// 延迟期间 ctx 取消/超时 → 本次调用以 ctx 错误收场（不等满延迟）——
+	// 超时/慢响应路径因此可确定性测试，不必裸 sleep。
+	Delay time.Duration
+	// Deltas 流式增量分段（llm#258）：非空时 Stream 逐段吐出该分段；
+	// 空 = 单块流（Content 整块，既有行为不变）。
+	Deltas []string
+	// ErrAfter 流式中途错误位（llm#258）：Deltas 非空且 ErrAfter > 0 时，
+	// 吐完前 ErrAfter 段增量后以 Err 作为**终态错误**终止流（已吐出的增量
+	// 对消费方可见）。0 = 不注入中途错误（Err 仍是整次调用的失败）。
+	ErrAfter int
 }
 
 // ToolCall 便捷构造单工具调用条目（name/arguments JSON）。
@@ -78,9 +93,8 @@ type Model struct {
 }
 
 // Generate 按 Script 依次响应。
-func (m *Model) Generate(_ context.Context, in []*schema.Message, _ ...model.Option) (*schema.Message, error) {
+func (m *Model) Generate(ctx context.Context, in []*schema.Message, _ ...model.Option) (*schema.Message, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if len(in) > 0 {
 		m.FirstInput = in[0].Content
 		m.LastInput = in[len(in)-1].Content
@@ -89,7 +103,13 @@ func (m *Model) Generate(_ context.Context, in []*schema.Message, _ ...model.Opt
 		m.Flats = append(m.Flats, flatMsgs(in))
 	}
 	resp, err := m.next()
+	// 锁在取到脚本条目后即释放：延迟注入在锁外（llm#259）——延迟期不占桩的
+	// 互斥锁，并发调用各等各的延迟，不会把桩串行化成一条队列。
+	m.mu.Unlock()
 	if err != nil {
+		return nil, err
+	}
+	if err := sleepCtx(ctx, resp.Delay); err != nil {
 		return nil, err
 	}
 	if resp.Err != nil {
@@ -123,9 +143,8 @@ func respMetaOf(resp Resp) *schema.ResponseMeta {
 // Stream 按同一脚本响应（Generate/Stream 共享调用序）：条目带 ToolCalls 时
 // 发带工具调用的消息，否则发 Content；ResponseMeta 与 Generate 同源填充。
 // StreamContent 非空时优先恒定内容（简洁的单内容流场景），空则回落到脚本条目。
-func (m *Model) Stream(_ context.Context, in []*schema.Message, _ ...model.Option) (*schema.StreamReader[*schema.Message], error) {
+func (m *Model) Stream(ctx context.Context, in []*schema.Message, _ ...model.Option) (*schema.StreamReader[*schema.Message], error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	// 与 Generate 同口径记录输入（提示词断言用——adk 部分路径走 Stream）
 	if len(in) > 0 {
 		m.FirstInput = in[0].Content
@@ -139,21 +158,23 @@ func (m *Model) Stream(_ context.Context, in []*schema.Message, _ ...model.Optio
 		// 序号由 next() 的 scriptIdx 独立推进——此前复用 Calls 作脚本下标，
 		// 捷径把序号凭空推进一格，随后 Generate 取到错位条目，耗尽保护失效。
 		m.Calls++
+		m.mu.Unlock()
 		return msgStream(&schema.Message{Role: schema.Assistant, Content: m.StreamContent}), nil
 	}
 	resp, err := m.next()
+	m.mu.Unlock() // 延迟注入在锁外（同 Generate 的口径）
 	if err != nil {
 		return nil, err
 	}
-	if resp.Err != nil {
+	if err := sleepCtx(ctx, resp.Delay); err != nil {
+		return nil, err
+	}
+	// 中途错误位只在「分段流 + ErrAfter>0」时成立——此时 Err 是流的终态错误，
+	// 不是整次调用的失败（建流前失败）。
+	if resp.Err != nil && !midStreamErr(resp) {
 		return nil, resp.Err
 	}
-	return msgStream(&schema.Message{
-		Role:         schema.Assistant,
-		Content:      resp.Content,
-		ToolCalls:    resp.ToolCalls,
-		ResponseMeta: respMetaOf(resp),
-	}), nil
+	return respStream(resp), nil
 }
 
 // flatMsgs 消息序列扁平串（提示词组装断言用）。
@@ -172,6 +193,73 @@ func msgStream(msg *schema.Message) *schema.StreamReader[*schema.Message] {
 	sw.Send(msg, nil)
 	sw.Close()
 	return sr
+}
+
+// midStreamErr 该条目是否是「流中途错误」形态（Deltas 分段 + ErrAfter>0）。
+func midStreamErr(resp Resp) bool {
+	return len(resp.Deltas) > 0 && resp.ErrAfter > 0
+}
+
+// respStream 按脚本条目构造流：Deltas 分段流（可选中途错误），否则单块流
+// （与既有行为逐字一致）。
+//
+// 分段流容量取 len(Deltas)+1：预填帧数不超过容量 ⇒ 发送端不阻塞（不需要
+// 转发 goroutine，ToolModel 的同步取帧不变量得以保留）。
+func respStream(resp Resp) *schema.StreamReader[*schema.Message] {
+	if len(resp.Deltas) == 0 {
+		return msgStream(&schema.Message{
+			Role:         schema.Assistant,
+			Content:      resp.Content,
+			ToolCalls:    resp.ToolCalls,
+			ResponseMeta: respMetaOf(resp),
+		})
+	}
+	sr, sw := schema.Pipe[*schema.Message](len(resp.Deltas) + 1)
+	// ErrAfter 是「吐出多少段增量之后注入终态错误」——超出增量总长的部分
+	// 视为「全部吐完后注入」（否则错误位永远落在循环外，终态错误发不出去）。
+	limit := len(resp.Deltas)
+	if resp.ErrAfter > 0 && resp.ErrAfter < limit {
+		limit = resp.ErrAfter
+	}
+	for _, d := range resp.Deltas[:limit] {
+		sw.Send(&schema.Message{Role: schema.Assistant, Content: d}, nil)
+	}
+	if resp.ErrAfter > 0 && resp.Err != nil {
+		// 中途错误：已吐出的增量对消费方可见，错误在此终止流
+		sw.Send(nil, resp.Err)
+	}
+	sw.Close()
+	return sr
+}
+
+// msgsStream 多帧消息流（ToolModel 的 ToolTag 改写后重建用）：帧序不变，
+// 末帧后可选携带一个终态错误（中途错误原样保留）。
+func msgsStream(msgs []*schema.Message, err error) *schema.StreamReader[*schema.Message] {
+	sr, sw := schema.Pipe[*schema.Message](len(msgs) + 1)
+	for _, m := range msgs {
+		sw.Send(m, nil)
+	}
+	if err != nil {
+		sw.Send(nil, err)
+	}
+	sw.Close()
+	return sr
+}
+
+// sleepCtx 可被 ctx 打断的延迟（llm#259）：零值立即返回；ctx 先到则返回
+// ctx 错误（超时/慢响应路径的确定性注入点）。
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
 }
 
 // next 取下一条脚本（内部已持锁）。每次真实调用（含空脚本/耗尽报错的那几次）
@@ -226,20 +314,34 @@ func (t *ToolModel) Generate(ctx context.Context, in []*schema.Message, opts ...
 	return out, nil
 }
 
-// Stream 同 Generate 的 ToolTag 口径。单块流同步取帧改写即可
-// （msgStream 不变量，见其注释）。
+// Stream 同 Generate 的 ToolTag 口径。分段流（llm#258）逐帧改写后重建——
+// 此前只取首帧就 Close，后续增量被丢弃；中途错误原样保留在重建后的流末
+// （已改写的帧对消费方可见，错误仍是终态错误）。
 func (t *ToolModel) Stream(ctx context.Context, in []*schema.Message, opts ...model.Option) (*schema.StreamReader[*schema.Message], error) {
 	sr, err := t.Model.Stream(ctx, in, opts...)
 	if err != nil || !t.derived || t.ToolTag == "" {
 		return sr, err
 	}
-	msg, rerr := sr.Recv()
-	sr.Close()
-	if rerr != nil {
-		return nil, rerr
+	var (
+		msgs []*schema.Message
+		rerr error
+	)
+	for {
+		msg, e := sr.Recv()
+		if errors.Is(e, io.EOF) {
+			break
+		}
+		if e != nil {
+			rerr = e
+			break
+		}
+		msgs = append(msgs, msg)
 	}
-	t.tagContent(msg)
-	return msgStream(msg), nil
+	sr.Close()
+	for _, msg := range msgs {
+		t.tagContent(msg)
+	}
+	return msgsStream(msgs, rerr), nil
 }
 
 // tagContent 派生副本给响应 Content 追加 ToolTag（父桩 derived=false 原样透传）。
