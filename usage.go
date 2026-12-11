@@ -86,18 +86,54 @@ func WithCallCounter(ctx context.Context) context.Context {
 
 type startKey struct{}
 
-// clientAccountingCtxKey 标记「本次模型调用的 token 记账由 Client 侧负责」
-// （Client 配置了任一遥测出口 OnUsage/OnUsageDetailed 时 generateRetry 打点）：
-// NewUsageHandler 检测到标记跳过发射——同一物理调用的 Generate 路径与
-// callbacks 路径只记一次账。
-type clientAccountingCtxKey struct{}
+// usageAccountedCtxKey 标记「本次模型调用的 token 记账已由别处负责」：
+// NewUsageHandler 检测到标记即跳过发射——同一物理调用只记一次账。
+//
+// 两类打标方共用**同一枚**标记（llm#266：把 Client 侧的机制化防线泛化为
+// 导出原语，让 agentrun 侧不再只有注释纪律）：
+//   - Client 侧（llm#132）：Client 配置了任一遥测出口 OnUsage/OnUsageDetailed
+//     时 generateRetry 打点——Generate 路径已记账；
+//   - 外部记账方：宿主用 SkipCallbacksUsage 显式打标（如 agentrun 的
+//     Config.OnUsage——流式路径由 agentrun 收流 concat 后自行回调记账）。
+//
+// 判据只此一处：handler 只认标记、不认「谁记的账」——两侧各写一份防重判据
+// 必然漂移（这正是 llm#266 记的缺口）。
+type usageAccountedCtxKey struct{}
 
+// withClientAccounting Client 侧打标（Client 配了任一遥测出口时 Generate
+// 路径已记账，llm#132）——与外部打标共用同一枚标记。
 func withClientAccounting(ctx context.Context) context.Context {
-	return context.WithValue(ctx, clientAccountingCtxKey{}, true)
+	return SkipCallbacksUsage(ctx)
 }
 
-func clientAccounted(ctx context.Context) bool {
-	v, _ := ctx.Value(clientAccountingCtxKey{}).(bool)
+// SkipCallbacksUsage 给 ctx 打「本次调用的用量已由别处记账」的标记：
+// NewUsageHandler 见到标记即**跳过发射**——同一笔用量不会被 callbacks 侧
+// 再记一次（两侧不双计）。
+//
+// 用途（llm#266）：agentrun 的 Config.OnUsage 与本 handler 记的是**同一笔**
+// 用量（流式路径下 agentrun 收流 concat 后自行回调一次），两个出口同时装配
+// 即双计。此前这条防线只写在注释里（Client 侧自 llm#132 起已是机制化的 ctx
+// 标记，agentrun 侧只有「择一装配」的注释纪律）——本函数把 agentrun 侧的
+// 防线也变成运行期可执行的标记。
+//
+// 用法：把返回的 ctx 传给**同一次物理调用**。
+//
+//	ctx = llm.SkipCallbacksUsage(ctx)
+//	msg, err := model.Generate(ctx, msgs)
+//
+// ⚠️ 打标即放弃 callbacks 侧记账：只在**确实**已由别处记同一笔账时打标，
+// 否则该次调用的用量在 callbacks 侧（token 看板 / 成本账本）静默丢一笔。
+// ⚠️ 只在同一笔上打标：一次调用里若还含别处独立记账的子调用，别在父 ctx
+// 上打标（会把子调用的账一并吞掉）。
+// ⚠️ 非流式 / 流式两路都生效：非流式走 OnEnd、流式走 OnEndWithStreamOutput，
+// 两侧认的是同一枚标记。
+func SkipCallbacksUsage(ctx context.Context) context.Context {
+	return context.WithValue(ctx, usageAccountedCtxKey{}, true)
+}
+
+// usageAccounted 读「已由别处记账」标记（Client 已记账 or 外部已记账）。
+func usageAccounted(ctx context.Context) bool {
+	v, _ := ctx.Value(usageAccountedCtxKey{}).(bool)
 	return v
 }
 
@@ -114,8 +150,9 @@ func clientAccounted(ctx context.Context) bool {
 // 口径）：Budget 是预算扣减不是遥测出口、不打标记，OnUsage + Budget + 本
 // handler 三件套同时装配会把同一笔用量计两处（handler 一笔 + Budget 扣一笔）
 // ——账单口径只看遥测出口则无碍，但两处都消费即翻倍。
-// ⚠ agentrun 场景：Config.OnUsage 与本 handler 记同一笔——**择一装配**
-// （两者没有共享防重标记，同时挂会双计）。
+// ⚠ agentrun 场景：Config.OnUsage 与本 handler 记同一笔——由记账方在同一次
+// 物理调用的 ctx 上打 SkipCallbacksUsage 标记后，本 handler 自动跳过
+// （llm#266：不再靠「择一装配」的注释纪律）；未打标仍双计。
 // DurationMS 以最近一次 OnStart（即本次调用）起点起算（llm#115）：handler
 // 挂在根/全局时，agent 循环每轮调用各自计时，不继承外层作用域起点。
 func NewUsageHandler(onRecord Sink) callbacks.Handler {
@@ -136,7 +173,7 @@ func NewUsageHandler(onRecord Sink) callbacks.Handler {
 			return ctx
 		}).
 		OnEndWithStreamOutputFn(func(ctx context.Context, info *callbacks.RunInfo, output *schema.StreamReader[callbacks.CallbackOutput]) context.Context {
-			if onRecord == nil || clientAccounted(ctx) || info == nil || info.Type == "" {
+			if onRecord == nil || usageAccounted(ctx) || info == nil || info.Type == "" {
 				// 不消费也必须关副本（eino 契约：handler 副本不关整条管道泄漏）
 				output.Close()
 				return ctx
@@ -195,9 +232,10 @@ func recordFromUsage(ctx context.Context, info *callbacks.RunInfo, usage *model.
 // usageRecordFrom 从 OnEnd 上下文与回调输出提取用量记录。
 // ok=false 表示应静默跳过（Client 已记账 / 无 RunInfo / 无真实用量）。
 func usageRecordFrom(ctx context.Context, info *callbacks.RunInfo, output callbacks.CallbackOutput) (UsageRecord, bool) {
-	// Client 侧已记账（任一遥测出口 OnUsage/OnUsageDetailed 配置时
-	// generateRetry 打点，llm#132）→ 跳过。
-	if clientAccounted(ctx) {
+	// 已由别处记账（Client 侧任一遥测出口 OnUsage/OnUsageDetailed 配置时
+	// generateRetry 打点，llm#132；或外部显式打标 SkipCallbacksUsage，
+	// llm#266）→ 跳过。
+	if usageAccounted(ctx) {
 		return UsageRecord{}, false
 	}
 	// 只认带 RunInfo 的 OnEnd，否则 token 双计、iteration 虚增。
