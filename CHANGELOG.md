@@ -4,6 +4,26 @@
 
 ## [v0.27.3] — 2026-12-11
 
+### 修复(wrap)：错误前缀归族 + 重试次数口径文档互指（llm#261 / llm#262 / llm#265）
+
+- wrap 包内错误前缀统一为 "wrap: <装饰器名> " 家族：fit / rate / continue 三族
+  此前与 "ctxfit/ctxrate/ctxcontinue" 两族并存，且 continue.go 的续写打断路径
+  挂着限速装饰器的旧前缀 ctxrate——按前缀排障的消费方会把续写故障算到限速
+  装饰器头上。错误标识符是排障归因面，不是修辞。
+- FitModel 校准槽 godoc 校正：实例内可变状态（calibMu/calibUsage/calibChars），
+  无包级注册表、无外部回灌 API；此前那句「无可变状态（校准在包级注册表）」
+  是 v0.12.0 校准收编前的旧世界残留，与文件头 doc 与字段实现三处相悖。
+- 三处「重试次数」口径文档互指：Client.MaxRetries 是尝试次数（含首次），
+  ResilientConfig.RetriesPerModel 与 port.WithRetries 是重试次数（不含首次）。
+  三处字段级文档各自正确，错位在跨面语义——装配层把同一份配置映射到不同
+  Generator 时尝试数静默漂移。语义统一（改 MaxRetries 为不含首次）属 BREAKING
+  变更，未落地。
+用例：wrap/issue_261_test.go（错误前缀家族）、issue_265_test.go 与
+port/issue_265_test.go（两族重试次数实跑钉死）。
+Closes #261
+Closes #262
+Closes #265
+
 ### 修复(llm)：六处流收场 goroutine 补 ctx/任务标签——panic 归因不再退化成裸栈（llm#264）
 
 六处 per-request 流收场 goroutine 全部用无标签无 ctx 的 async.GoSafe：panic 上报时
@@ -33,6 +53,23 @@ client.go 的 waitBackoffGap 用 `time.After(delay)` 等退避窗口：time.Afte
 验证：新增 issue_260_test.go（取消/超时两条路径必须亚秒级返回 + 正常路径等满窗口）；
 GOWORK=off go build ./... 与 go test -race -count=1 ./... 全绿、gofmt -l . 空、
 go vet 干净、golangci-lint v2.14.0 零告警。
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/concurrency v0.46.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/concurrency` | `v0.45.0` | `v0.46.0` |
+| `github.com/oekit/pkg` | `v0.76.0` | `v0.78.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG 条目（版本段由下次发版的 `prewrite` 生成）。
+无站点生成物（该仓不需要）
+
 
 ## [v0.27.2] — 2026-12-11
 
