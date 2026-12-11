@@ -9,7 +9,7 @@ packages:
   - pkg: port
     level: Experimental
     since: v0.27.0
-    reason: 多后端 Completer 窄接口（非 eino 宿主的模型可替换面，与根包共用预算/成本口径）；未过一个 minor 无 breaking 窗口（api-compat.md 晋级条件一），初值如实记为不承诺兼容
+    reason: 多后端 Completer 窄接口（非 eino 宿主的模型可替换面，与根包共用预算/成本口径；llm#258 起含流式路径 CompleteStream，llm#263 起是退避曲线单源 port.BackoffCurve 的所在处——根包与窄接口链共用一份）；未过一个 minor 无 breaking 窗口（api-compat.md 晋级条件一），初值如实记为不承诺兼容
   - pkg: wrap
     level: Experimental
     since: v0.27.0
@@ -33,4 +33,4 @@ packages:
   - pkg: conformance
     level: Experimental
     since: v0.27.0
-    reason: Completer 窄接口合规契约套件（面向第三方实现者的验收场景集，oekit cachetest 方法论移植）；未过一个 minor 无 breaking 窗口（api-compat.md 晋级条件一），初值如实记为不承诺兼容
+    reason: Completer 窄接口合规契约套件（面向第三方实现者的验收场景集，oekit cachetest 方法论移植；llm#258 起含流式契约组 RunStream，非流式 7 组 + 流式 11 组子测试）；未过一个 minor 无 breaking 窗口（api-compat.md 晋级条件一），初值如实记为不承诺兼容
