@@ -590,7 +590,7 @@ const fitNoteMargin = 32
 // fitNoteFloor 候选消息的 rune 数下限：低于此值的消息截断后「正文+注记」不缩
 // 反涨（注记本身就 ~20 rune），参与裁剪即零进展死循环——不选（wrap L3 的
 // 「置换后必须变小」守卫同款，第八轮审计）。
-var fitNoteFloor = utf8.RuneCountInString("\n"+textutil.TruncNote("§", 0, textutil.FitInputNote)) + 4
+var fitNoteFloor = utf8.RuneCountInString("\n"+textutil.TruncWithNote("§", 0, textutil.FitInputNote)) + 4
 
 // fitInput 发送前输入自守恒：总输入超 (窗口-输出预留)×2×0.9 时，截断最长的
 // user 消息并留痕（兜底层，正常轮不到）。返回错误 = 全部可裁对象穷尽后仍超限
@@ -772,7 +772,7 @@ func longestTrimable(msgs []*schema.Message, sizes []int, skip []bool) int {
 func trimMsgContent(msgs []*schema.Message, sizes []int, idx int, keep int) int {
 	m := msgs[idx]
 	cloned := *m
-	cloned.Content = "\n" + textutil.TruncNote(m.Content, keep, textutil.FitInputNote)
+	cloned.Content = "\n" + textutil.TruncWithNote(m.Content, keep, textutil.FitInputNote)
 	n := MsgRuneCount(&cloned)
 	delta := sizes[idx] - n
 	if delta <= 0 {

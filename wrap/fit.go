@@ -149,7 +149,7 @@ func FitMessages(msgs []*schema.Message, limitChars int) ([]*schema.Message, Fit
 			keep := max(limitChars-(total-l)-32, 0)
 			if keep < l {
 				cloned := *out[longest]
-				cloned.Content = "\n" + textutil.TruncNote(out[longest].Content, keep, textutil.FitInputNote)
+				cloned.Content = "\n" + textutil.TruncWithNote(out[longest].Content, keep, textutil.FitInputNote)
 				nl := utf8.RuneCountInString(cloned.Content)
 				total -= l - nl
 				sizes[longest] = nl
@@ -181,7 +181,7 @@ func FitMessages(msgs []*schema.Message, limitChars int) ([]*schema.Message, Fit
 		if keep <= 0 {
 			cloned.Content = toolPlaceholder
 		} else {
-			cloned.Content = textutil.TruncNote(out[big].Content, keep, textutil.FitInputNote)
+			cloned.Content = textutil.TruncWithNote(out[big].Content, keep, textutil.FitInputNote)
 		}
 		nl := utf8.RuneCountInString(cloned.Content)
 		total -= l - nl
