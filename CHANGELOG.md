@@ -2,7 +2,7 @@
 
 > 本文件由 `matrix-tools/scripts/gen_changelogs.py` 从 git 历史生成，按 tag 切段、取每段内的 conventional commit 渲染。
 
-## [v0.27.3] — 2026-12-11
+## [v0.27.3] — 2026-12-12
 
 ### 新增(llm)：退避曲线单源 + 流式契约组 + llmtest 延迟注入（llm#258 / llm#259 / llm#263 / llm#267）
 
@@ -99,6 +99,22 @@ client.go 的 waitBackoffGap 用 `time.After(delay)` 等退避窗口：time.Afte
 验证：新增 issue_260_test.go（取消/超时两条路径必须亚秒级返回 + 正常路径等满窗口）；
 GOWORK=off go build ./... 与 go test -race -count=1 ./... 全绿、gofmt -l . 空、
 go vet 干净、golangci-lint v2.14.0 零告警。
+
+### 重构：textutil.TruncNote → textutil.TruncWithNote（随 textx v0.15.0 的弃用迁移）
+
+textx v0.15.0 把 `textutil.TruncNote` 更名为 `TruncWithNote`（与 spill.TruncNote 同名异义，textx#131），
+旧名保留为 Deprecated 别名一个 minor 周期 ⇒ 仍可编译，但 staticcheck 的 SA1019
+会把「用了已弃用标识符」判红 ⇒ 本仓四处调用点随地板抬升一并迁移。
+- wrap/fit.go:152,184 与 client.go:593,775：textutil.TruncNote → textutil.TruncWithNote
+- 语义逐字未变（更名不改行为）；GOWORK=off go build / go test ./... 全绿，golangci-lint 0 issues
+
+- 构建：依赖地板对齐——github.com/oagentkit/textx v0.14.1 → v0.15.0
+
+打 tag 时刻的依赖地板必须是当时的最新：textx v0.15.0 已发布（本次巡检的 textx
+发版，带五条 issue 收口），本仓地板仍钉在 v0.14.1 ⇒ release.py doctor 判红。
+- go.mod / go.sum 抬到 textx v0.15.0；无代码改动
+- GOWORK=off go build ./... 与 go test ./... 全绿（8 包）；gofmt 无输出
+
 
 - 杂务(deps)：依赖地板追到最新——github.com/oekit/concurrency v0.47.0
 
