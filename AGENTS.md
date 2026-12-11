@@ -12,12 +12,16 @@
            ＋ Langfuse Public API **只读客户端**（自 `obs/langfuse` 迁入，读写同域：
              写端是 otelgen.go 的 OTel generation 出口，读端是本仓 langfuse_read.go）
 `port/`  ← 窄接口层（**不引 eino**）：Complete(ctx, req) (string, error) 形态的
-           降级链 / 任务级预算 / 成本记账；预算与成本内核由根包下沉而来，
-           两条路径共用同一份实现（llm.CostTracker == port.CostTracker）
+           降级链 / 任务级预算 / 成本记账 + 流式（CompleteStream / StreamCompleter）；
+           预算与成本内核由根包下沉而来，两条路径共用同一份实现
+           （llm.CostTracker == port.CostTracker）；**退避曲线单源**也住这里
+           （port.BackoffCurve：根包 Client / 模型级限流退避装饰器 / 窄接口链
+           Chain 三条路径共用一份，不引 eino 的位置才有资格当单源）
 `decision/` ← **判定面客户端**：System One 协议的非自回归判定模型（Jev/Laya/Kev/
            Clef…）——三原语 choice/score/noul + 校准置信口径（本地算）
 `wrap/`
-`llmtest/`
+`llmtest/` ← eino ChatModel/Provider 的脚本化测试桩（**只进测试二进制**）：
+           延迟注入（Resp.Delay）/ 分段流（Resp.Deltas）/ 流中途错误（Resp.ErrAfter）
 ```
 
 > **包为什么住在 module 根（不要再挪回子目录）**
