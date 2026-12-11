@@ -4,6 +4,52 @@
 
 ## [v0.27.3] — 2026-12-11
 
+### 新增(llm)：退避曲线单源 + 流式契约组 + llmtest 延迟注入（llm#258 / llm#259 / llm#263 / llm#267）
+
+llm#263 退避曲线单源：曲线实现下沉到 port.BackoffCurve（不依赖 eino 的位置），
+根包 client.go 的 waitBackoffGap / backoffDelayJittered 与模型级限流退避装饰器
+改调它；port.Chain 补抖动与 httpjson.RetryAfterFrom 采信——此前窄接口链带着
+自己的一份确定性倍增，并行任务共享窄接口链时 429 群在确定性时点上整队同步
+重撞（根包 llm#189 论证过的失效形态），服务端 Retry-After 在此路径完全不可见。
+搬家保持逐字等价：限流档地板 min(5s, ceil)、单边向上抖动、封顶档软上限。
+llm#267 限流档最小等待地板可关：新增 WithRetryMinDelay(d)（d<=0 = 关地板，
+首拍即基准），缺省维持既有行为（存量等待序列逐字节不变）；Retry-After 补
+错误侧回落（WithRetryAfterFallback 显式开启，契约同 httpx.RetryAfterHint）——
+裸模型消费方不经传输层包装时建议只在错误链里，sink 里没有。
+llm#258 conformance 补流式契约组：port 新增可选扩展接口 StreamCompleter 与
+Chain.CompleteStream，流式路径的降级/预算/熔断语义钉死（降级只发生在建流前、
+预算判定仍在调用前、熔断记账在流收尾时发生、终态错误保留已收增量）；conformance
+新增 RunStream（11 个流式子测试）+ 正/负对照；llmtest 的 Stream 桩经适配后跑
+同一套件——流式链路此前零契约。
+llm#259 llmtest.Resp 补 Delay 延迟注入字段（零值 = 不延迟，延迟期 ctx 可打断）
+——超时/慢响应路径可确定性测试，不必裸 sleep。
+变更面：
+- 新增 port/backoff.go、port/stream.go、conformance/stream.go
+- 改动 client.go、ratelimit_retry.go、port/port.go、llmtest/llmtest.go
+- 文档同步 README.md、AGENTS.md（导出符号与包结构）
+
+### 修复(llm)：agentrun 双计防线机制化——导出 SkipCallbacksUsage 记账标记（#266）
+
+agentrun 的 Config.OnUsage 与 llm.NewUsageHandler 记的是同一笔用量，两个出口
+同时装配即双计。此前这条防线只写在注释里（Client 侧自 llm#132 起已是机制化的
+ctx 标记，agentrun 侧只有「择一装配」的注释纪律）——本 PR 把 agentrun 侧的
+防线也变成运行期可执行的标记。
+改动：
+- usage.go：把 withClientAccounting 泛化为导出标记 SkipCallbacksUsage——
+  Client 侧打标与外部打标落到同一枚 ctx 标记（防重判据单源），NewUsageHandler
+  的非流式（OnEnd）与流式（OnEndWithStreamOutput）两路都认这枚标记；
+- usage.go：NewUsageHandler 的 godoc 把 agentrun 场景的「择一装配」注释纪律
+  改写成「打 SkipCallbacksUsage 标记后自动跳过」；
+- usage_test.go：既有白盒用例改调改名后的 usageAccounted（语义不变）；
+- issue_266_test.go：四条用例钉住契约——双挂场景不双计 / 未打标照常发射 /
+  Client 侧与外部侧两处打标落到同一枚标记 / 流式分支同样跳过。
+行为影响：纯加法——未打标的调用路径行为逐字不变；新导出符号不破坏任何既有
+API（根包 api-lifecycle 定级 Experimental，additive 无兼容窗口问题）。
+跨仓接线待办（本 PR 不含）：agentrun 侧在流式路径且 Config.OnUsage 非空时于
+run ctx 打 llm.SkipCallbacksUsage 标记——依赖 llm 先发版（agent go.mod 钉
+llm 的 tag，新导出符号须随 tag 下发），故留待发版后接线。
+Refs #266
+
 ### 修复(wrap)：错误前缀归族 + 重试次数口径文档互指（llm#261 / llm#262 / llm#265）
 
 - wrap 包内错误前缀统一为 "wrap: <装饰器名> " 家族：fit / rate / continue 三族
@@ -54,6 +100,21 @@ client.go 的 waitBackoffGap 用 `time.After(delay)` 等退避窗口：time.Afte
 GOWORK=off go build ./... 与 go test -race -count=1 ./... 全绿、gofmt -l . 空、
 go vet 干净、golangci-lint v2.14.0 零告警。
 
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/concurrency v0.47.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/concurrency` | `v0.46.0` | `v0.47.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG 条目（版本段由下次发版的 `prewrite` 生成）。
+无站点生成物（该仓不需要）
+
 - 杂务(deps)：依赖地板追到最新——github.com/oekit/concurrency v0.46.0
 
 | 依赖 | 现地板 | 抬到 |
@@ -69,6 +130,13 @@ oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落�
 与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
 只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG 条目（版本段由下次发版的 `prewrite` 生成）。
 无站点生成物（该仓不需要）
+
+
+- 文档(api-lifecycle)：同步 port / conformance 的定级理由（流式与退避单源）
+
+port 包职责因 llm#258 / llm#263 扩大（流式路径 CompleteStream + 退避曲线单源
+port.BackoffCurve 的所在处），conformance 因 llm#258 增加流式契约组 RunStream——
+定级理由是人看的真相，随职责变化同步（level/since 未变，仍是 Experimental）。
 
 
 ## [v0.27.2] — 2026-12-11
