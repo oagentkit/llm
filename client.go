@@ -75,7 +75,18 @@ type Client struct {
 	// 宿主自带限速器只需实现 Wait）；nil = 不限速。
 	Limiter Waiter
 
-	MaxRetries int           // 最大尝试次数（含首次），默认 3
+	// MaxRetries 最大尝试次数（**含首次**），默认 3。
+	//
+	// ⚠ 口径与仓内另两处**不同**（llm#265）：本字段是「尝试次数」（配 3 = 最多
+	// 发 3 次请求）；ResilientConfig.RetriesPerModel 与 port.WithRetries 是
+	// 「重试次数」（**不含首次**，配 3 = 最多发 4 次请求）。三处字段级文档各自
+	// 正确，错位在跨面语义：装配层把同一份「重试次数」映射到不同 Generator 时
+	// （StageRouter 混装 Client/Resilient 是官方推荐形态）尝试数静默漂移，
+	// 退避总预算与成本随之失真。
+	//
+	// 本仓当前只做**文档互指**（短期口径）；把本字段收敛为「不含首次」属
+	// BREAKING 变更，须走 0.x minor 的 breaking 窗口，尚未落地。
+	MaxRetries int
 	BaseDelay  time.Duration // 指数退避基准，默认 2s
 	// MaxDelay 退避上限，默认 30s。封顶档是**软上限**（llm#189）：计算退避
 	// ≥MaxDelay 的档位在 [MaxDelay, MaxDelay×(1+抖动比例)) 内打散，不硬钳——

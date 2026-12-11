@@ -80,7 +80,7 @@ func (m *ContinueModel) Generate(ctx context.Context, input []*schema.Message, o
 			// 半截当完整品：包装后上抛（llm#69——此前 errors.Is 判到
 			// DeadlineExceeded 时返回 ctx.Err()==nil，(半截, nil) 零错误成功）
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				return msg, fmt.Errorf("ctxrate: 续写被 provider 侧取消/限时打断（半截输出，不当完整品）: %w", err)
+				return msg, fmt.Errorf("wrap: continue 续写被 provider 侧取消/限时打断（半截输出，不当完整品）: %w", err)
 			}
 			return msg, nil // 续写失败：返回已得部分
 		}
@@ -165,7 +165,7 @@ func isTruncated(msg *schema.Message) bool {
 func (m *ContinueModel) WithTools(tools []*schema.ToolInfo) (einomodel.ToolCallingChatModel, error) {
 	bound, ok := m.BaseChatModel.(einomodel.ToolCallingChatModel)
 	if !ok {
-		return nil, errors.New("ctxcontinue: 内层模型不支持工具绑定 stage=" + m.Stage)
+		return nil, errors.New("wrap: continue 内层模型不支持工具绑定 stage=" + m.Stage)
 	}
 	nb, err := bound.WithTools(tools)
 	if err != nil {

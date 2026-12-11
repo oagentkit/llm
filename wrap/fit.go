@@ -289,7 +289,18 @@ func copyMsgs(msgs []*schema.Message) []*schema.Message {
 // ---------- BaseChatModel 装饰器 ----------
 
 // FitModel 输入自守恒装饰器：Generate/Stream 前做两级拟合，窗口 ≤0 时直通。
-// 无可变状态（校准在包级注册表），可跨任务共享。
+//
+// 校准槽是**实例内可变状态**（llm#262）：calibMu/calibUsage/calibChars 挂在
+// 实例上，mutex 保护，同实例并发下 last-writer-wins（恒为某个完整配对，无错位）。
+// 校准样本来自**响应直采**（usage × 本次实发 rune，同一次调用内配对）——
+// **没有包级注册表、也没有外部回灌 API**；此前「无可变状态（校准在包级注册表）」
+// 的注释是 v0.12.0 校准收编前的旧世界残留，与文件头 doc、字段实现三处相悖，
+// 会让消费方误以为拷贝/共享无并发代价。
+//
+// 跨任务共享口径：不同实例互不串槽（不同 Stage/模型的装饰各一份）；同一实例
+// 跨任务共享时校准样本互相覆盖（last-writer-wins）——需要稳定系数请按
+// Stage/模型各建一个实例。WithTools 派生**不继承**校准槽（派生实例的校准从
+// 自身响应重新采样）。
 type FitModel struct {
 	einomodel.BaseChatModel
 	Stage     string
@@ -401,7 +412,7 @@ func (f *FitModel) observeUsage(ctx context.Context, sr *schema.StreamReader[*sc
 func (f *FitModel) WithTools(tools []*schema.ToolInfo) (einomodel.ToolCallingChatModel, error) {
 	bound, ok := f.BaseChatModel.(einomodel.ToolCallingChatModel)
 	if !ok {
-		return nil, fmt.Errorf("ctxfit: 内层模型不支持工具绑定 stage=%s type=%T", f.Stage, f.BaseChatModel)
+		return nil, fmt.Errorf("wrap: fit 内层模型不支持工具绑定 stage=%s type=%T", f.Stage, f.BaseChatModel)
 	}
 	nb, err := bound.WithTools(tools)
 	if err != nil {
