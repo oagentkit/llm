@@ -2,6 +2,38 @@
 
 > 本文件由 `matrix-tools/scripts/gen_changelogs.py` 从 git 历史生成，按 tag 切段、取每段内的 conventional commit 渲染。
 
+## [v0.27.3] — 2026-12-11
+
+### 修复(llm)：六处流收场 goroutine 补 ctx/任务标签——panic 归因不再退化成裸栈（llm#264）
+
+六处 per-request 流收场 goroutine 全部用无标签无 ctx 的 async.GoSafe：panic 上报时
+ctx 是 Background、无 task 标签、无 stage/model——排障只剩裸栈。六处全部换为
+async.GoSafeWithContextLabeled，携带调用方的请求 ctx 与固定任务标签：
+- llm/usage.go            → llm.usage_stream
+- obsx/tracing.go         → obsx.trace_stream
+- obsx/otelgen.go         → obsx.otelgen_stream
+- wrap/fit.go             → wrap.fit_stream（observeUsage 增 ctx 形参）
+- wrap/breaker.go         → wrap.breaker_stream
+- wrap/governor.go        → wrap.governor_stream
+行为不变：panic 仍被 async 收编（仓规禁裸 go func），goroutine 生命周期与 eino
+流关闭纪律（恰好 Close 一次）一字未动。
+验证：新增 issue_264_test.go——流收场 goroutine 内 panic 被收编后，上报 ctx 必须带
+请求 ctx 的值与任务标签；回退自证：把 usage.go 换回 async.GoSafe 后该用例判红
+（标签为空），换回即绿。GOWORK=off go build ./... 与 go test -race -count=1 ./...
+全绿、gofmt -l . 空、go vet 干净、golangci-lint v2.14.0 零告警。
+
+### 修复(llm)：退避等待计时器改 NewTimer——取消路径不再滞留 armed timer（llm#260）
+
+client.go 的 waitBackoffGap 用 `time.After(delay)` 等退避窗口：time.After 的计时器
+在 ctx 先取消时仍 armed 到自然触发——取消路径上白挂一个最长 5 分钟的 timer
+（Retry-After 采信上限），高并发 429 + 批量取消场景下 timer 堆积「无界但看不出来」。
+改为 `time.NewTimer(delay)` + `defer t.Stop()`：等待随返回即刻释放。同仓窄接口路径
+（port/port.go 的 sleep）已是这一形态，此次与之收编为同一写法。
+等待时长语义逐字不变（同一 delay 值、同一 select 分支、ctx 取消仍原样上抛）。
+验证：新增 issue_260_test.go（取消/超时两条路径必须亚秒级返回 + 正常路径等满窗口）；
+GOWORK=off go build ./... 与 go test -race -count=1 ./... 全绿、gofmt -l . 空、
+go vet 干净、golangci-lint v2.14.0 零告警。
+
 ## [v0.27.2] — 2026-12-11
 
 - 杂务(deps)：依赖地板追到最新——github.com/oekit/logx v0.15.1

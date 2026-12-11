@@ -430,10 +430,16 @@ func waitBackoffGap(ctx context.Context, attempt int, base, ceil time.Duration, 
 			delay = SelectRetryDelay(delay, after)
 		}
 	}
+	// 计时器显式释放（llm#260）：time.After 的计时器在 ctx 先取消时仍 armed
+	// 到自然触发——取消路径上白挂一个最长 5 分钟的 timer（Retry-After 采信
+	// 上限），高并发 429 + 批量取消场景下计时器堆积不可见。NewTimer +
+	// defer Stop 让等待随返回即刻释放；等待时长语义逐字不变。
+	t := time.NewTimer(delay)
+	defer t.Stop()
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-time.After(delay):
+	case <-t.C:
 		return nil
 	}
 }

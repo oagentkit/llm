@@ -146,7 +146,10 @@ func NewUsageHandler(onRecord Sink) callbacks.Handler {
 			// 此前同步排空副本流会把真流式阻塞成「全量生成完才返回」（首分片
 			// 延迟=全程生成时间，v0.10.32 起默认开流的 text_delta 全部积压）。
 			// ctx/info 为只读值，goroutine 内读取安全；Iteration 为 atomic。
-			async.GoSafe(func() {
+			// GoSafeWithContextLabeled（llm#264）：流收场 goroutine 携带
+			// 请求 ctx 与任务标签——panic 归因不再退化成裸栈，可按请求/任务
+			// 维度聚合。fn 收到的 ctx 就是调用方传入的那一个（值可见）。
+			async.GoSafeWithContextLabeled(ctx, "llm.usage_stream", func(ctx context.Context) {
 				defer output.Close()
 				usage, _, finish := obsx.DrainStreamUsage(output)
 				if usage == nil {

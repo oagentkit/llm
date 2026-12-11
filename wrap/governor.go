@@ -74,7 +74,9 @@ func (m *GovernorModel) Stream(ctx context.Context, input []*schema.Message, opt
 	}
 	// 在飞名额覆盖整段流消费：转发收口（EOF/错误/消费方提前关闭）时归还。
 	out, w := schema.Pipe[*schema.Message](1)
-	async.GoSafe(func() {
+	// GoSafeWithContextLabeled（llm#264）：流收场 goroutine 携带请求 ctx
+	// 与任务标签——panic 归因可按请求/任务聚合，不再退化成裸栈。
+	async.GoSafeWithContextLabeled(ctx, "wrap.governor_stream", func(context.Context) {
 		defer release()
 		for {
 			chunk, err := sr.Recv()
