@@ -352,7 +352,7 @@ func TestGenerateRetryMarksAccountingForDetailed_Issue132(t *testing.T) {
 		if _, err := c.Generate(context.Background(), "R1", msgs("hi")); err != nil {
 			t.Fatal(err)
 		}
-		if !clientAccounted(cap.lastCtx) {
+		if !usageAccounted(cap.lastCtx) {
 			t.Fatal("generateRetry 应打「Client 已记账」防重标记（OnUsageDetailed 也是遥测出口，llm#132）")
 		}
 	}
@@ -369,7 +369,7 @@ func TestGenerateRetryMarksAccountingForDetailed_Issue132(t *testing.T) {
 	if _, err := c.Generate(context.Background(), "R1", msgs("hi")); err != nil {
 		t.Fatal(err)
 	}
-	if clientAccounted(cap.lastCtx) {
+	if usageAccounted(cap.lastCtx) {
 		t.Fatal("无任何 Client 侧遥测出口时不应打防重标记（Budget 不算遥测出口的既有口径同理）")
 	}
 }
