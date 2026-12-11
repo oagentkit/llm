@@ -67,7 +67,7 @@ func (m *RateModel) wait(ctx context.Context) error {
 func (m *RateModel) WithTools(tools []*schema.ToolInfo) (einomodel.ToolCallingChatModel, error) {
 	bound, ok := m.BaseChatModel.(einomodel.ToolCallingChatModel)
 	if !ok {
-		return nil, errors.New("ctxrate: 内层模型不支持工具绑定")
+		return nil, errors.New("wrap: rate 内层模型不支持工具绑定")
 	}
 	nb, err := bound.WithTools(tools)
 	if err != nil {

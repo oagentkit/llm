@@ -137,7 +137,11 @@ func (e *AttemptError) Unwrap() []error {
 
 // ResilientConfig 弹性客户端配置。
 type ResilientConfig struct {
-	// RetriesPerModel 每模型重试次数（不含首次），默认 2。
+	// RetriesPerModel 每模型重试次数（**不含首次**），默认 2（= 最多 3 次尝试）。
+	//
+	// ⚠ 口径与 Client.MaxRetries 不同（llm#265）：Client.MaxRetries 是「尝试
+	// 次数（含首次）」（配 3 = 发 3 次），本字段是「重试次数（不含首次）」
+	// （配 3 = 发 4 次）；port.WithRetries 与本字段同口径。
 	RetriesPerModel int
 	// BreakerTrip 模型熔断阈值（连续失败次数），默认 3。
 	BreakerTrip int

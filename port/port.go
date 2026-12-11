@@ -186,7 +186,11 @@ func WithBreaker(b *Breakers) ChainOption {
 	}
 }
 
-// WithRetries 每个环节的重试次数（不含首次），默认 1（即不重试）。
+// WithRetries 每个环节的重试次数（**不含首次**），默认 1（即不重试）。
+//
+// ⚠ 口径与 Client.MaxRetries 不同（llm#265）：Client.MaxRetries 是「尝试
+// 次数（含首次）」（配 3 = 发 3 次），本选项是「重试次数（不含首次）」
+// （配 3 = 发 4 次）；llm.ResilientConfig.RetriesPerModel 与本选项同口径。
 func WithRetries(n int) ChainOption {
 	return func(c *Chain) {
 		if n > 0 {
