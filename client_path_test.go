@@ -115,8 +115,14 @@ func TestClientGenerateBudgetAccounting(t *testing.T) {
 	if c.UsedTokens() != 150 {
 		t.Fatalf("UsedTokens = %d", c.UsedTokens())
 	}
-	if c.RawModel() != model.BaseChatModel(m) {
-		t.Fatal("RawModel 应返回构造时传入的模型")
+	// RawModel 现在返回**计量包装后**的模型（裸模型直驱不再绕过记账）：
+	// 包住构造时传入的同一模型，但不再是它本身。
+	rm := c.RawModel()
+	if rm == model.BaseChatModel(m) {
+		t.Fatal("RawModel 应返回计量包装后的模型，而不是裸模型")
+	}
+	if _, ok := rm.(*meteredModel); !ok {
+		t.Fatalf("RawModel 应返回计量模型，实际 %T", rm)
 	}
 }
 
