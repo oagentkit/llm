@@ -32,7 +32,8 @@ type Generator interface {
 	// UsedTokens 返回该客户端累计消耗的 token 数（无预算绑定时返回 0）。
 	UsedTokens() int
 	// RawModel 返回底层 eino 模型（供 ReAct agent 等需要裸模型的场景；
-	// Resilient 返回主模型——降级仅覆盖 Generate/GenerateJSON 路径）。
+	// Resilient 返回带 failover 的链模型）。返回的模型**带计量层**——裸模型
+	// 直驱路径同样记账并在调用前做预算判定（裸模型直驱不再绕过预算）。
 	RawModel() model.BaseChatModel
 }
 
@@ -302,29 +303,55 @@ func (r *Resilient) PrimaryModel() model.BaseChatModel {
 
 // RawModel Generator 接口实现：等价 RawModelWithFailover()——裸模型路径同样获得
 // 链式降级（v0.10.9 起不再返回未装饰的主模型；要主模型裸实例用 PrimaryModel）。
-// ⚠ 此路径不受 Budget/Tracker/熔断约束（failover 薄切换刻意不做记账——ReAct
-// 主路径依赖此形态时预算可被烧穿、Tracker 对该路径消耗记零；需要硬上限时勿把
-// RawModel 交给不受限消费方，或消费方自行在回调侧记账）。
+//
+// ⚠ 行为变化（裸模型直驱不再绕过预算）：此路径现已受 Budget/Tracker 约束——
+// 每个链节的模型都包了计量层（rawmodel.go），每次物理尝试各记一次账（失败的
+// 也记），并在**调用前**做预算判定（口径与 walkChain/stepChain 一致）：预算耗尽
+// 直接报错，**不调底层模型**。仍不受约束的是熔断与限速（failover 薄切换刻意
+// 不做这两样——薄切换语义不变）。
 func (r *Resilient) RawModel() model.BaseChatModel { return r.RawModelWithFailover() }
 
 // RawModelWithFailover 把整条 Provider 链包装成一个带 failover 的 BaseChatModel：
 // ReAct 等裸模型路径按链序降级，不再静默丢弃降级链（此前 RawModel 返回未装饰的
 // 主模型——链/熔断只覆盖 Generate/GenerateJSON，两条路径两套命运）。语义与
-// FailoverModel 一致：薄切换（无熔断/限速/预算/同模型重试），全败上抛末个模型错误，
+// FailoverModel 一致：薄切换（无熔断/限速/同模型重试），全败上抛末个模型错误，
 // 切换经 OnFallback 观测。
+//
+// 计量：每个链节的模型各自包一层计量模型——降级链上每次物理尝试（失败的也记）
+// 各记一次账，不会因 failover 把多跳尝试合并成一笔；FailoverModel 自身不记账，
+// 故同一笔物理调用只记一次（无双计）。记账出口与 Resilient.Generate 路径同源
+// （buildClient）：任务预算 r.Budget、OnUsage（model = 实际执行的模型）、
+// Tracker 成本。stage 打 RawModelStage（"raw_model"）。
 func (r *Resilient) RawModelWithFailover() model.BaseChatModel {
 	ps := r.chain.Providers
 	links := make([]ChainLink, len(ps))
 	for i, p := range ps {
-		links[i] = ChainLink{Model: p.Model(), Name: p.ModelName()}
+		links[i] = ChainLink{Model: r.meteredProviderModel(p), Name: p.ModelName()}
 	}
 	fm := NewFailoverModel(links...)
 	fm.OnFailover = func(from, to, _ string) {
 		if r.OnFallback != nil {
-			r.OnFallback(from, to, "raw_model", "切换备选模型")
+			r.OnFallback(from, to, RawModelStage, "切换备选模型")
 		}
 	}
 	return fm
+}
+
+// meteredProviderModel provider 链节的计量版裸模型。
+//
+// nil 链节原样交出——FailoverModel 的 nil 链节防御接管（报「failover 链含
+// nil 模型」），不在本层判死。
+//
+// 记账出口复用 buildClient：任务预算（r.Budget）、OnUsage（model = 该链节的
+// 模型名）、Tracker 成本——与 Resilient.Generate 路径同一套口径与单价解析。
+// provider 的模型若本身已是计量模型（宿主自建 Provider 适配器包着已计量的
+// 模型），取其内层裸模型由本层统一记账——同一笔物理调用只记一次。
+func (r *Resilient) meteredProviderModel(p Provider) model.BaseChatModel {
+	raw := p.Model()
+	if isNilModel(raw) {
+		return raw
+	}
+	return newMeteredModel(raw, r.buildClient(p), RawModelStage)
 }
 
 // UsedTokens Generator 接口实现：返回预算累计消耗。

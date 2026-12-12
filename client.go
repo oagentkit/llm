@@ -10,6 +10,8 @@
 //   - provider/openai：Provider 抽象与多后端 + FallbackChain 降级链
 //   - resilient/failover：弹性客户端（降级矩阵/熔断/预算短路）+ 裸模型路径的
 //     FailoverModel 装饰器
+//   - rawmodel：裸模型路径的计量包装器（调用前预算判定 + 调用后按物理尝试
+//     记账——裸模型直驱不再绕过预算/用量/成本三套记账）
 //   - budget/cost/usage：预算、成本、完整用量采集三套记账
 //   - stage_router：按业务阶段路由模型
 package llm
@@ -110,8 +112,34 @@ func NewClient(m model.BaseChatModel, modelName string, budget TokenAccountant) 
 	}
 }
 
-// RawModel 返回底层 eino 模型（Generator 接口实现）。
-func (c *Client) RawModel() model.BaseChatModel { return c.Model }
+// RawModel 返回**计量包装后**的底层 eino 模型（Generator 接口实现，签名不变）。
+//
+// ⚠ 行为变化（裸模型直驱不再绕过预算）：此前直接交出裸模型，而记账只发生在
+// Client.oneAttempt（Generate/GenerateJSON 路径）——ADK/ReAct agent 循环直接
+// 驱动它时完全绕过记账（Budget.Used() 恒为 0、Tracker 记零），调用前的预算
+// 短路对这条路径形同虚设。现在交出的模型每次物理调用都记账，且**调用前**做
+// 预算判定（口径与 resilient.go 的链路前判定一致）：预算耗尽直接报错，
+// **不调底层模型**；stage 打 RawModelStage（"raw_model"）。
+//
+// ⚠ 对外 API 收窄（发版说明需标注）：返回值的**动态类型**由「provider 模型」
+// 收窄为计量包装（*meteredModel）——它实现 BaseChatModel 与
+// ToolCallingChatModel（WithTools 透传，ADK 绑工具路径不受影响），但**不实现
+// eino 已废弃的 model.ChatModel.BindTools**（仓内装饰器家族 Fit/Rate/Continue
+// 同款；仓内零处依赖旧行为，已核）。对返回值做具体类型断言或走废弃 BindTools
+// 的宿主需改用 ToolCallingChatModel.WithTools。
+//
+// 遥测出口归属：计量层是遥测出口之一。入参 ctx 已被标记「已由别处记账」
+// （SkipCallbacksUsage）⇒ 本层不发 Client 侧遥测但照常扣预算；未标记 ⇒ 本层
+// 发遥测并给下游 ctx 打标记（callbacks 侧据此跳过同一笔，不双记）。详见
+// rawmodel.go 的文件头。
+//
+// 内层模型为 nil（装配遗漏）时原样交出——nil 链节的判定面仍归降级链/调用方。
+func (c *Client) RawModel() model.BaseChatModel {
+	if isNilModel(c.Model) {
+		return c.Model
+	}
+	return newMeteredModel(c.Model, c, RawModelStage)
+}
 
 // UsedTokens 返回累计消耗 token 数（无预算绑定时返回 0）。
 func (c *Client) UsedTokens() int {
@@ -196,8 +224,21 @@ func MsgsRuneCount(msgs []*schema.Message) int {
 	return total
 }
 
+// account 成功面记账（遥测出口 + 预算扣减）——Generate 路径的既有入口。
 func (c *Client) account(stage string, in []*schema.Message, out *schema.Message) {
+	c.accountTokens(stage, in, out, true)
+}
+
+// accountTokens 成功面记账内核：telemetry=false 时**只扣预算、不发遥测出口**
+// （OnUsage/OnUsageDetailed）——裸模型路径的入参 ctx 已被标记「已由别处记账」
+// 时用它避免同一笔被记两次（预算扣减不归防重面：预算是预算，不是遥测）。
+//
+// TotalTokens/FinishReason 一并落（与 usage.go 的 callbacks 侧记录同口径）：
+// 此前 Client 侧记录缺 TotalTokens，按该字段聚合的看板在 Client 侧记录上
+// 恒为 0（callbacks 侧同笔却有值——两侧口径分叉）。
+func (c *Client) accountTokens(stage string, in []*schema.Message, out *schema.Message, telemetry bool) {
 	var p, comp, cached int
+	var finish string
 	if out != nil && out.ResponseMeta != nil && out.ResponseMeta.Usage != nil {
 		u := out.ResponseMeta.Usage
 		p, comp = u.PromptTokens, u.CompletionTokens
@@ -210,16 +251,23 @@ func (c *Client) account(stage string, in []*schema.Message, out *schema.Message
 			comp = estimateMsgTokens([]*schema.Message{out})
 		}
 	}
-	if c.OnUsage != nil {
-		c.OnUsage(stage, p, comp)
+	if out != nil && out.ResponseMeta != nil {
+		finish = out.ResponseMeta.FinishReason
 	}
-	if c.OnUsageDetailed != nil {
-		c.OnUsageDetailed(stage, UsageRecord{
-			Model:            c.ModelName,
-			PromptTokens:     p,
-			CachedTokens:     cached,
-			CompletionTokens: comp,
-		})
+	if telemetry {
+		if c.OnUsage != nil {
+			c.OnUsage(stage, p, comp)
+		}
+		if c.OnUsageDetailed != nil {
+			c.OnUsageDetailed(stage, UsageRecord{
+				Model:            c.ModelName,
+				PromptTokens:     p,
+				CachedTokens:     cached,
+				CompletionTokens: comp,
+				TotalTokens:      p + comp,
+				FinishReason:     finish,
+			})
+		}
 	}
 	if c.Budget != nil {
 		c.Budget.Add(p + comp)
@@ -232,17 +280,35 @@ func (c *Client) account(stage string, in []*schema.Message, out *schema.Message
 // 大概率已受理计费）却零记账，曾让预算短路对失败面失效：RetriesPerModel×
 // 多模型链下失败消耗完全不可见，成本看板成功/失败两套账。与成功路径 account
 // 按物理尝试互斥（成功记账真实 usage、失败记估算），不双计。
+// accountFailed 失败面记账（llm#191）：失败拿不到 provider usage，按估算记
+// prompt 侧、completion 记 0——UsageRecord.Partial 标记区分「失败面估算」与
+// 成功面记账。请求已发出（AttemptTimeout 打断/429/5xx/传输中断——provider
+// 大概率已受理计费）却零记账，曾让预算短路对失败面失效：RetriesPerModel×
+// 多模型链下失败消耗完全不可见，成本看板成功/失败两套账。与成功路径 account
+// 按物理尝试互斥（成功记账真实 usage、失败记估算），不双计。
 func (c *Client) accountFailed(stage string, in []*schema.Message) {
+	c.accountFailedTokens(stage, in, true)
+}
+
+// accountFailedTokens 失败面记账内核：telemetry=false 时只扣预算、不发遥测
+// 出口（与 accountTokens 同纪律——预算扣减不归防重面）。
+//
+// TotalTokens 与成功面同口径（prompt+completion，失败面 completion=0 ⇒
+// total=prompt）；FinishReason 取不到（无响应）⇒ 留空。
+func (c *Client) accountFailedTokens(stage string, in []*schema.Message, telemetry bool) {
 	p := estimateMsgTokens(in)
-	if c.OnUsage != nil {
-		c.OnUsage(stage, p, 0)
-	}
-	if c.OnUsageDetailed != nil {
-		c.OnUsageDetailed(stage, UsageRecord{
-			Model:        c.ModelName,
-			PromptTokens: p,
-			Partial:      true,
-		})
+	if telemetry {
+		if c.OnUsage != nil {
+			c.OnUsage(stage, p, 0)
+		}
+		if c.OnUsageDetailed != nil {
+			c.OnUsageDetailed(stage, UsageRecord{
+				Model:        c.ModelName,
+				PromptTokens: p,
+				TotalTokens:  p,
+				Partial:      true,
+			})
+		}
 	}
 	if c.Budget != nil {
 		c.Budget.Add(p)
@@ -253,6 +319,11 @@ func (c *Client) accountFailed(stage string, in []*schema.Message) {
 // 确定性失败（鉴权/权限/上下文超限）不重试；429 退避下限提高后值得等
 // （单客户端无备选可切）。stage 同时注入 ctx（obsx.WithStage）——eino
 // callbacks handler 可读到业务阶段。
+//
+// ⚠ 遗留缺口（不在本次范围）：本路径**没有调用前预算闸门**——预算耗尽时
+// Generate 仍会调用底层模型并继续扣减（预算短路只在 Resilient 降级链与裸模型
+// 路径上有）。补齐需另开 issue：闸门口径与 resilient.go 的链路前判定一致，
+// 且不得改变既有重试/退避行为。
 func (c *Client) Generate(ctx context.Context, stage string, msgs []*schema.Message) (*schema.Message, error) {
 	ctx = obsx.WithStage(ctx, stage)
 	msgs = copyMsgs(msgs) // fitInput 只改副本，不污染调用方的切片
