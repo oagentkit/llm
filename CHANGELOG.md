@@ -277,8 +277,9 @@ WithClassifier 同纪律（Breakers 无禁用态，本选项不存在「显式�
 - 构建：依赖地板对齐——pkg → v0.61.2
 - 构建：依赖地板对齐——pkg v0.60.0 → v0.61.1
 
-- 杂务(deps)：依赖地板追到最新——github.com/oekit/pkg v0.89.1
+- 杂务(changelog)：预写 v0.27.5 待发版段
 
+* chore(deps): 依赖地板追到最新——github.com/oekit/pkg v0.89.1
 | 依赖 | 现地板 | 抬到 |
 |---|---|---|
 | `github.com/oekit/pkg` | `v0.89.0` | `v0.89.1` |
@@ -291,6 +292,10 @@ oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落�
 与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
 只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
 无站点生成物（该仓不需要）
+* docs(changelog): 预写 v0.27.5 待发版段
+由 release.py prewrite 生成。
+本提交**只**改 CHANGELOG.md——混入别的文件会被 squash 合成一个提交，
+生成器按「实际改了哪些文件」剔除零信息量提交的判据就会失效。
 
 - 杂务(deps)：依赖地板追到最新——github.com/oekit/pkg v0.89.0
 
