@@ -2,6 +2,17 @@
 
 > 本文件由 `matrix-tools/scripts/gen_changelogs.py` 从 git 历史生成，按 tag 切段、取每段内的 conventional commit 渲染。
 
+## [v0.28.0] — 2026-12-24
+
+### 新增(usage)：UsageRecord 透出 CacheWriteTokens——缓存写入与命中分列入账
+
+eino v0.9.21 起 schema.PromptTokenDetails 新增 CacheWriteTokens（本轮写入
+前缀缓存的 prompt token）。Anthropic 类端点缓存写入单价显著高于命中——
+UsageRecord 只有一维 CachedTokens 时成本模型算不准。两个映射点
+（callbacks 侧 recordFromUsage / Client 侧 accountTokens）各补一行透传，
+端点不回传时恒 0（零行为，存量不受影响）。OnUsage 旧签名不动。
+测试：两映射点各一组断言（带值透传 + 未回传 details 恒 0）。
+
 ## [v0.27.5] — 2026-12-24
 
 ### 新增：WithRateLimitRetry 模型级 429 退避装饰——RawModel 直驱路径弹性补位（#100）
