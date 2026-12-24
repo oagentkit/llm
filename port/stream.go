@@ -116,9 +116,21 @@ func (c *Chain) attemptStream(ctx context.Context, e chainEntry, req Request, ge
 	sc, ok := e.c.(StreamCompleter)
 	if !ok {
 		// 非流式环节：整段输出作为单条增量交出（既有宿主零改动的回落）。
+		// 熔断记账口径与 attempt 对齐（本分支无环内重试，Complete 失败即该
+		// 环节的最终结局）：此前只报 accountFailed，Failure/Abandon 双缺——
+		// 真实失败永不计入连败统计，该路径的熔断永远跳不开（成功却记
+		// Success，记账不对称）；ctx 取消时半开探测占位不释放，熔断停在
+		// 半开直到探测超时才自愈。
 		out, err := e.c.Complete(ctx, req)
 		if err != nil {
 			c.accountFailed(e.name, req)
+			if ctx.Err() != nil {
+				// 用户主动中止：放弃这次放行，不计失败统计（连续取消会误熔断，
+				// 与 attempt 同口径）。
+				c.breakers.Abandon(e.name, gen)
+				return nil, err
+			}
+			c.breakers.Failure(ctx, e.name, gen)
 			return nil, withVerdict(err, verdictOf(c.classify, err))
 		}
 		c.breakers.Success(e.name, gen)
