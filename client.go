@@ -237,14 +237,15 @@ func (c *Client) account(stage string, in []*schema.Message, out *schema.Message
 // 此前 Client 侧记录缺 TotalTokens，按该字段聚合的看板在 Client 侧记录上
 // 恒为 0（callbacks 侧同笔却有值——两侧口径分叉）。
 func (c *Client) accountTokens(stage string, in []*schema.Message, out *schema.Message, telemetry bool) {
-	var p, comp, cached int
+	var p, comp, cached, cacheWrite int
 	var finish string
 	if out != nil && out.ResponseMeta != nil && out.ResponseMeta.Usage != nil {
 		u := out.ResponseMeta.Usage
 		p, comp = u.PromptTokens, u.CompletionTokens
-		// 前缀缓存命中量（CachedTokens ⊆ PromptTokens）：只在真实 usage 路径取，
-		// 估算路径无缓存概念、留 0。
+		// 前缀缓存命中量（CachedTokens ⊆ PromptTokens）与写入量（v0.9.21 起
+		// 透出）：只在真实 usage 路径取，估算路径无缓存概念、留 0。
 		cached = u.PromptTokenDetails.CachedTokens
+		cacheWrite = u.PromptTokenDetails.CacheWriteTokens
 	} else {
 		p = estimateMsgTokens(in)
 		if out != nil {
@@ -263,6 +264,7 @@ func (c *Client) accountTokens(stage string, in []*schema.Message, out *schema.M
 				Model:            c.ModelName,
 				PromptTokens:     p,
 				CachedTokens:     cached,
+				CacheWriteTokens: cacheWrite,
 				CompletionTokens: comp,
 				TotalTokens:      p + comp,
 				FinishReason:     finish,
