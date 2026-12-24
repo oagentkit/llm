@@ -319,11 +319,9 @@ func (c *Client) accountFailedTokens(stage string, in []*schema.Message, telemet
 // 确定性失败（鉴权/权限/上下文超限）不重试；429 退避下限提高后值得等
 // （单客户端无备选可切）。stage 同时注入 ctx（obsx.WithStage）——eino
 // callbacks handler 可读到业务阶段。
-//
-// ⚠ 遗留缺口（不在本次范围）：本路径**没有调用前预算闸门**——预算耗尽时
-// Generate 仍会调用底层模型并继续扣减（预算短路只在 Resilient 降级链与裸模型
-// 路径上有）。补齐需另开 issue：闸门口径与 resilient.go 的链路前判定一致，
-// 且不得改变既有重试/退避行为。
+// 预算：每次物理调用前过闸（budgetGate，含环内重试复查），耗尽即拦——
+// 与 Resilient 降级链、裸模型路径同一口径（事后扣减等于没有预算）；
+// 哨兵 port.ErrBudgetExhausted，errors.Is 可判。
 func (c *Client) Generate(ctx context.Context, stage string, msgs []*schema.Message) (*schema.Message, error) {
 	ctx = obsx.WithStage(ctx, stage)
 	msgs = copyMsgs(msgs) // fitInput 只改副本，不污染调用方的切片
@@ -341,7 +339,7 @@ func (c *Client) generateFitted(ctx context.Context, stage string, msgs []*schem
 	pol := c.retryPolicy()
 	out, attempts, err := c.generateRetry(ctx, stage, msgs, pol)
 	if err != nil {
-		return nil, fmt.Errorf("llm: %s 调用失败（已重试 %d 次）: %w", stage, attempts-1, err)
+		return nil, fmt.Errorf("llm: %s 调用失败（已重试 %d 次）: %w", stage, max(attempts-1, 0), err)
 	}
 	return out, nil
 }
@@ -383,11 +381,23 @@ type retryPolicy struct {
 	attemptTimeout time.Duration
 }
 
-// generateRetry 单模型重试核心（全包唯一实现）：限速 → 截断后提升 MaxTokens
-// （一次）→ Generate → finish_reason=length 转错误并记账 → 按 ClassifyLLMError
-// 决定重试。ctx 取消原样上抛。
+// generateRetry 单模型重试核心（全包唯一实现）：预算闸 → 限速 → 截断后提升
+// MaxTokens（一次）→ Generate → finish_reason=length 转错误并记账 → 按
+// ClassifyLLMError 决定重试。ctx 取消原样上抛。
 // 返回值 attempts 为实际执行的物理尝试数（错误文案「已重试 N 次」的真实计数，
 // 不再按 policy 上限谎报）。
+
+// budgetGate 调用前预算闸（Client 路径补齐；此前 Generate/GenerateJSON 全路径
+// 无闸——预算耗尽仍发起 provider 调用、事后扣减等于没有预算）。判定与文案
+// 与 resilient.go 的链路前判定逐字同口径；哨兵复用 port.ErrBudgetExhausted
+// （与 port.Chain.budgetGate 同源），宿主 errors.Is 可编程分流。budget 未绑定
+// 时闸常开。
+func (c *Client) budgetGate(stage string) error {
+	if c.Budget == nil || c.Budget.Remaining() > 0 {
+		return nil
+	}
+	return fmt.Errorf("%w（stage=%s，已用 %d）", port.ErrBudgetExhausted, stage, c.Budget.Used())
+}
 func (c *Client) generateRetry(ctx context.Context, stage string, msgs []*schema.Message, pol retryPolicy) (*schema.Message, int, error) {
 	// Client 侧已配置任一遥测出口（OnUsage / OnUsageDetailed，llm#132 起两者
 	// 同口径）时打标记：NewUsageHandler 检测到标记跳过发射——同一次物理调用
@@ -413,6 +423,13 @@ func (c *Client) generateRetry(ctx context.Context, stage string, msgs []*schema
 	boostTokens := 0
 	attempts := 0
 	for attempt := range pol.maxAttempts {
+		// 预算闸（每次物理调用前，含环内重试复查——port.go llm#186 同纪律，
+		// 补齐 Client 路径此前的遗留缺口）：失败面估算记账（llm#191）与并发
+		// 任务共烧同一预算都可能把 Remaining 压到 ≤0，下一轮不再盲发。放在
+		// 退避等待**之前**：注定不发的下一轮不该白等一个完整退避。
+		if err := c.budgetGate(stage); err != nil {
+			return nil, attempts, err
+		}
 		if attempt > 0 {
 			if !sameModelRetryDecision(pol.chainFallback, lastHint, lastErr) {
 				break
