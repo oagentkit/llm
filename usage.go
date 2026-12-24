@@ -25,6 +25,11 @@ type UsageRecord struct {
 	Model            string
 	PromptTokens     int
 	CachedTokens     int
+	// CacheWriteTokens 本轮**写入**前缀缓存的 prompt token（eino v0.9.21 起
+	// 透出 schema.PromptTokenDetails.CacheWriteTokens）：与 CachedTokens
+	// （命中/读取）分列——Anthropic 类端点缓存写入单价显著高于命中，成本
+	// 模型只有把两个维度分开才算得准。端点不回传时为 0。
+	CacheWriteTokens int
 	CompletionTokens int
 	ReasoningTokens  int
 	TotalTokens      int
@@ -207,6 +212,7 @@ func recordFromUsage(ctx context.Context, info *callbacks.RunInfo, usage *model.
 		Model:            info.Type,
 		PromptTokens:     usage.PromptTokens,
 		CachedTokens:     usage.PromptTokenDetails.CachedTokens,
+		CacheWriteTokens: usage.PromptTokenDetails.CacheWriteTokens,
 		CompletionTokens: usage.CompletionTokens,
 		ReasoningTokens:  usage.CompletionTokensDetails.ReasoningTokens,
 		TotalTokens:      usage.TotalTokens,
