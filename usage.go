@@ -22,9 +22,9 @@ import (
 
 // UsageRecord 单次 LLM 调用的用量记录。
 type UsageRecord struct {
-	Model            string
-	PromptTokens     int
-	CachedTokens     int
+	Model        string
+	PromptTokens int
+	CachedTokens int
 	// CacheWriteTokens 本轮**写入**前缀缓存的 prompt token（eino v0.9.21 起
 	// 透出 schema.PromptTokenDetails.CacheWriteTokens）：与 CachedTokens
 	// （命中/读取）分列——Anthropic 类端点缓存写入单价显著高于命中，成本
