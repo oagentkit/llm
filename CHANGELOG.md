@@ -2,6 +2,519 @@
 
 > 本文件由 `matrix-tools/scripts/gen_changelogs.py` 从 git 历史生成，按 tag 切段、取每段内的 conventional commit 渲染。
 
+## [v0.27.5] — 2026-12-24
+
+### 新增：WithRateLimitRetry 模型级 429 退避装饰——RawModel 直驱路径弹性补位（#100）
+
+弹性栈（Resilient 降级链/熔断/预算 + Client.generateRetry 同模型重试）只
+覆盖 Generator 自家路径；RawModel() 返回的裸 eino 模型被 ReAct 直接驱动时
+429 一次失败即硬错——bianque 为此手搓完整 RetryModel 装饰器（552 次 429
+灭三专家的生产实证）。
+新增 WithRateLimitRetry(inner, opts...)（根包，与 breaker/限速装饰器同族）：
+- 只重试限流类失败（ClassifyLLMError→IsRateLimit），非限流错误原样快速
+  上抛；ctx 取消立即让位
+- 缺省曲线 = bianque 生产实证形态：5 次尝试、2s 基准、32s 封顶、0.25 单边
+  向上抖动；WithRetryAttempts/BaseDelay/MaxDelay/JitterRatio 可配
+- 退避曲线与 Retry-After 取舍与 Client.generateRetry 单源同化：
+  backoffDelayJittered/waitBackoffGap（抖动器可配，包级 retryJitter 行为不变）
+- ToolCallingChatModel 双形态：WithTools 派生沿用同一退避配置；
+  IsCallbacksEnabled 转发内层（llm#86 防 usage 双计）
+- 流一旦建立即原样交还（本层不触碰流生命周期）；装饰位指引：包在限速治理
+  层之外（重试重入重新排队，退避不占在飞配额）
+- 兼容层 llm/llm 镜像新符号（TestCompatParity 红转绿）
+兼容性取舍：纯 opt-in 装饰器，RawModel()/RawModelWithFailover() 默认行为
+不变（直驱用户的时延语义不受影响）；默认开启留待观察期后另议。
+close #100
+
+### 修复(llm)：Client 路径调用前预算闸 + CompleteStream 回落分支熔断记账
+
+1. generateRetry 循环顶加 budgetGate（单点覆盖入口+环内复查）：此前
+   Generate/GenerateJSON 全路径无调用前预算闸——预算耗尽仍发起 provider
+   调用、事后扣减等于没有预算（AGENTS.md 预算红线；代码注释自认遗留
+   缺口）。判定与文案与 resilient.go 逐字同口径，哨兵复用
+   port.ErrBudgetExhausted（errors.Is 可编程分流）；闸在退避等待之前——
+   注定不发的下一轮不白等。generateFitted 的重试计数渲染 max(attempts-1,0)
+   修入口闸报「已重试 -1 次」的文案。
+2. port.Chain.CompleteStream 非流式回落分支（既有宿主零改动形态）补齐
+   熔断记账：此前只报 accountFailed，Failure/Abandon 双缺——真实失败永不
+   计入连败统计（该路径熔断永远跳不开，成功却记 Success 记账不对称）；
+   ctx 取消时半开探测占位不释放（滞留到探测超时才自愈）。记账口径与
+   attempt 对齐：取消走 Abandon、其余失败按最终结局报 Failure+verdict。
+测试：预算闸四用例（入口拦/环内复查/GenerateJSON 同闸/无预算零行为）+
+熔断记账两用例（trip 开闸/取消 Abandon 释放探测占位）。
+
+### 修复(llm)：裸模型路径补计量——RawModel 交出的模型不再绕过预算
+
+根因：
+- Client.RawModel() 直接返回裸模型 c.Model，而记账只发生在 Client.oneAttempt
+  （Generate/GenerateJSON 路径）——ADK/ReAct agent 循环直驱裸模型时，预算/用量/
+  成本三套记账全部失明：Budget.Used() 恒为 0、Tracker 记零；
+- Resilient.RawModelWithFailover() 用各 provider 的裸模型拼 FailoverModel，同样
+  零计量；
+- 于是 resilient.go 的**调用前**预算短路（Remaining() <= 0）对这条路径永远不可能
+  触发——仓纪律是「预算判定必须在调用前，不能事后扣减」，现状连事后扣减都没有。
+判定口径：
+- 调用前：Budget.Remaining() <= 0 ⇒ 返回
+  "llm: raw_model 任务 token 预算已耗尽（N）"（与 resilient.go 的链路前判定
+  文案与格式逐字一致），**不调底层模型**；
+- 调用后：成功走 account（优先真实 usage；provider 没给 usage 时按
+  estimateMsgTokens 估算），失败走 accountFailed（prompt 侧估算、completion 记
+  0、标 Partial）——成功/失败互斥，同一笔物理调用只记一次；
+- stage 标签统一为 RawModelStage（"raw_model"，与 failover 回调原标签同值）。
+遥测出口的归属（F2——本仓既定方向的机械化）：
+- 计量层是遥测出口之一，与 callbacks 侧 NewUsageHandler、宿主自装的
+  agentrun.Config.OnUsage 可能指向同一笔物理调用。此前本层只「加」标记
+  （SkipCallbacksUsage）不「读」标记 ⇒ 外部已记同一笔时本层仍会再记一笔（双记）。
+- 现在：入参 ctx 已被标记「已由别处记账」⇒ 本层**不发** Client 侧遥测
+  （OnUsage/OnUsageDetailed），但**照常扣预算**（预算是预算扣减不是遥测出口，
+  与 usage.go「Budget 不在防重面」同口径）；入参 ctx 未标记 ⇒ 本层发遥测并给
+  下游 ctx 打标记（callbacks 侧据此跳过同一笔，不双计）。
+- 选「实现」而非「写注释让宿主择一装配」的理由：llm#266 已把两枚 ctx 标记收敛
+  到同一枚 key 并导出 SkipCallbacksUsage 原语，本仓方向就是把它机械化；「择一
+  装配」靠注释纪律在多出口并存时必然漂移。预算与遥测分开后，两类出口各记各的、
+  预算不丢。
+UsageRecord 信息量对齐（F3）：
+- account()/accountFailed() 构造的 UsageRecord 此前不填 TotalTokens（按该字段
+  聚合的看板在 Client 侧记录上恒为 0，而 callbacks 侧同笔有值——两侧口径分叉）；
+  现在补 TotalTokens = prompt+completion（失败面 completion=0 ⇒ total=prompt），
+  并在能取到时补 FinishReason（out.ResponseMeta.FinishReason），与 usage.go 的
+  callbacks 侧记录同口径。
+- ⚠ 这是对 **Generate 路径**记录字段的取值变化（此前 TotalTokens 恒 0、
+  FinishReason 恒空）；仓内既有测试无「TotalTokens == 0」断言（已核），全绿。
+行为变化（修复前 vs 修复后）：
+- 修复前：RawModel().Generate 成功 → Budget.Used() 恒为 0；预算耗尽照样发请求；
+  Resilient 降级链裸模型路径全程零记账，Tracker 记零；Client 侧 UsageRecord 的
+  TotalTokens 恒 0。
+- 修复后：同一调用 → Budget.Used() = 真实 usage（100+50=150）；预算耗尽直接报错
+  且底层模型 0 次调用（错误文案逐字等于「llm: raw_model 任务 token 预算已耗尽
+  （100）」）；Resilient 降级链每次物理尝试各记一次（失败一跳记失败面估算、
+  成功一跳记真实 usage 7/3），failover 不重复记同一笔；OnUsage 的 model 为实际
+  执行的模型、stage 为 raw_model；Tracker 成本不再记零；Client 侧 UsageRecord
+  带 TotalTokens/FinishReason。
+- 不变：Generate/GenerateJSON 的调用/重试/退避行为、failover 薄切换语义（熔断/
+  限速仍不覆盖裸模型路径）、公开签名（RawModel 仍返回 model.BaseChatModel）。
+流式路径改为「拉取式」（F5）：
+- 此前是转发式（另起协程把源流帧搬进 eino Pipe）：eino 的 StreamWriter.Send
+  没有 ctx 面，消费方既不读也不 Close 时协程永久滞留在 Send，且永不记账
+  （探针实测 goroutine 滞留 + used=0）。
+- 现在改为 schema.StreamReaderWithConvert 拉取式：消费方 Recv 直接驱动源流，
+  全程无转发协程 ⇒ 无滞留；收尾记账由三条互斥路径承担——读到 EOF → 成功面；
+  源流终态错误 → 失败面；ctx 取消（context.AfterFunc 兜底，覆盖消费方既不读
+  也不 Close）→ 失败面。AfterFunc 在 ctx 结束前不占常驻协程。
+- 源流的 Close 仍归消费方（eino 契约：reader 恰好 Close 一次）——本层不代关，
+  免得消费方随后 Close 撞 double-close panic（eino 的 Close 不幂等）。
+- 消费方中途放弃（Close 后不读完）的记账落在 ctx 结束那一刻（请求已发出，
+  provider 大概率已计费，不静默不记）。
+对外行为/文档口径：
+- F2/F6（API 收窄，发版说明需标注）：RawModel() 返回值的动态类型由「provider
+  模型」收窄为计量包装——实现 BaseChatModel 与 ToolCallingChatModel（WithTools
+  透传，ADK 绑工具路径不受影响），但**不实现 eino 已废弃的 model.ChatModel.
+  BindTools**（仓内装饰器家族 Fit/Rate/Continue 同款；仓内零处依赖旧行为，已核）。
+  对返回值做具体类型断言或走废弃 BindTools 的宿主需改用
+  ToolCallingChatModel.WithTools。
+- F7（既有缺口，不在本次范围，另开 issue）：Client.Generate 路径仍**没有调用前
+  预算闸门**——预算耗尽时 Generate 仍会调用底层模型并继续扣减（预算短路只在
+  Resilient 降级链与裸模型路径上有）。已在 client.go 的 Generate 文档处标注。
+- 真实 provider 是否回 usage 未实测（依赖侧代码确认可达）：eino-ext/components/
+  model/openai@v0.1.13 → eino-ext/libs/acl/openai@v0.1.17，chat_model.go 的
+  Generate（~771）、流式帧（~1215）、usage-only 尾帧（~1239）都写
+  ResponseMeta.Usage，请求侧显式开 StreamOptions{IncludeUsage:true}（~849）。
+  本次未发起任何真实 API 调用。
+验证：
+- gofmt -l . 无输出；go vet ./... 通过；go test -race -count=1 ./... 全绿；
+- 新增 rawmodel_test.go：16 条判据（真实 usage 记账 / 无 usage 估算 / 失败面
+  Partial / 预算耗尽拦下且零调用 + 错误文案逐字一致 / 降级链逐跳记账 / 流式记账
+  / 流式失败面 / 流式被放弃时 ctx 取消兜底记账且不留驻协程 / 工具绑定派生仍计量
+  / 嵌套不双计 / ctx 标记纪律 / 遥测抑制与发射两条 / UsageRecord 携带
+  TotalTokens+FinishReason）；
+- 有牙齿：同一份判据指向修复前实现（b206831 的 client.go+resilient.go 在临时目录
+  /tmp/verify_b_teeth2-* 拼装）→ 16/16 判红（Budget.Used() 实际 0、预算耗尽仍
+  发请求、遥测发 0 次）；修复后同 16 条全绿。
+未核验边界：
+- 真实 provider 行为未实测（无真实 API 调用）：usage 是否真回、流式尾帧形态、
+  ctx 取消时 provider 侧读循环的终止时机；
+- eino ADK/ReAct 端到端未跑（只验证到 ToolCallingChatModel.WithTools 派生链）；
+- 仅 macOS/darwin arm64 跑过，linux 平台未验证；
+- 熔断与限速仍未覆盖裸模型路径；Resilient.PrimaryModel() 仍返回未计量的裸模型
+  （不在本次范围）。
+
+### 修复(test)：recovery_test 弃 append 返回值赋回——ineffassign（lint 门禁红）
+
+- 33d302b
+
+### 修复(client)：防重标记覆盖 OnUsageDetailed，只配它不再同一次调用双计用量（#132）
+
+generateRetry 的「Client 已记账」防重标记只判 c.OnUsage != nil，而
+account 对 OnUsage / OnUsageDetailed 两个遥测出口独立发射——只配
+OnUsageDetailed（需要 cached 的消费方用的完整用量回调）时标记不打，
+callbacks 侧 NewUsageHandler 对同一次物理调用再记一条：token/成本
+翻倍（issue 实测 A/B/C 三形态，B 合计 2 条）。
+- 标记条件改为 c.OnUsage != nil || c.OnUsageDetailed != nil；Budget
+  仍不在防重面（第六轮审计口径不变：只配预算时 callbacks 侧遥测
+  不得被吞）。
+- 同步修正 usage.go 三处防重说明与 client.go OnUsageDetailed godoc：
+  两者同属 Client 侧遥测出口、同口径参与防重。
+- 反证样本：两个出口都不配时仍不打标记（callbacks 侧是唯一记账
+  出口，标记误打会静默吞掉用量遥测）。
+测试：TestClientOnUsageDetailedDedup_Issue132（只配 Detailed，handler
+0 条）、TestClientUsageOutletDedupMatrix_Issue132（A/B/C/D 四形态
+钉约）、TestGenerateRetryMarksAccountingForDetailed_Issue132（白盒
+捕获 ctx 断言标记注入 + 无出口反证）。
+
+### 修复(resilient)：WithBudget 补抄 PriceTable，任务级 fan-out 不再静默回落内建参考价（#131）
+
+Resilient.WithBudget 逐字段显式构造新实例时漏掉 PriceTable：任务级
+fan-out 路径（Dispatcher 经 BudgetInjector 注入预算）复制出的实例
+PriceTable == nil，取价静默回落内建参考价——契约价高于内建价时成本
+被低估、低于时被高估（issue 实测同一笔调用差 240 倍），两个方向都
+不报错。
+- WithBudget 补上 PriceTable: r.PriceTable（测试断言指针同一 + 端到端
+  金额口径：直用原实例与经 WithBudget 实例同样按契约价记 3000 USD）。
+- 防漏抄护栏：TestResilientWithBudgetCopiesAllFields_Issue131 反射
+  逐字段比对 WithBudget 前后实例（豁免 Budget/mu/lastModel），新增
+  字段漏抄立即翻红——本次漏抄的直接原因即手工列举字段（PriceTable
+  是 OnFallback 之后加进结构体的）。改用浅拷贝不可行：Resilient 含
+  sync.Mutex，*r 触发 vet copylocks。
+- 反证样本：构造契约价表 + 显式给价置零的 Provider，价表丢失时记为
+  unpriced（TotalCostUSD=0 且 UnpricedCalls=1），断言不成立即翻红。
+
+### 修复(recovery)：BusyAdmissionDelay 空表 fail-safe，退避表改原子快照读写（#130）
+
+BusyAdmissionDelays 是导出的可变包级 var，BusyAdmissionDelay 在
+retry >= len(t) 时把下标夹成 len-1——空表下即 -1，index out of range
+panic，且发生在 LLM 重试路径上（issue 附独立模块程序实测复现）。
+- 取值 fail-safe：生效表为空（nil/空切片）返回 0（空表 = 不退避），
+  负序号取第一档、越界取最后一档的既有语义不变；任何输入不再可能
+  算出下标 -1。
+- 并发收口（oagentkit/agentkit#167 上游侧）：热路径改读
+  atomic.Pointer 快照（防御性拷贝，与导出 var 连底层数组都不共享），
+  包外直写 var 不再与运行时读构成 data race。
+- 新增导出 SetBusyAdmissionDelays（原子替换 + 入参防御性拷贝 + 空表
+  拒绝 ErrEmptyBusyAdmissionDelays——agentkit 门面 setter 既有口径下沉）
+  与 ErrEmptyBusyAdmissionDelays；llm/ 兼容层同步镜像（AST 奇偶校验
+  强制）。导出 var BusyAdmissionDelays 保留（签名不变），语义改为
+  初始化缺省的兼容镜像——直写它不再影响取值，godoc 已声明迁移路径。
+- 核对同包其余 len-1 夹取点：仅此一处。
+测试：TestBusyAdmissionDelayEmptyTableRepro_Issue130（置空 var 不再
+panic）、TestBusyAdmissionDelayEmptySnapshotFailsafe_Issue130（白盒
+注入空快照，全序号 fail-safe 0）、TestSetBusyAdmissionDelays_Issue130
+（空表拒绝/夹取/防御性拷贝）、TestBusyAdmissionDelayConcurrentSwap_
+Issue130（4 读者 + 原子替换写者，-race 下无撕裂/无 race）。
+
+### 修复(wrap)：ContinueModel 续写轮返回 ToolCalls 以续写轮为基座合并，工具调用决策不再静默丢弃（#116）
+
+- ff72af6
+
+### 修复(usage)：OnStart 起点改为最近一次调用起点——嵌套作用域 DurationMS 不再从根起点单调虚涨（#115）
+
+- 1439fe1
+
+### 修复(errors)：数字 marker 词边界排除「小数点+数字」——"429.5ms" 不再假阳性限流白等退避（#114）
+
+- bd483ed
+
+### 修复(stagerouter)：UsedTokens 去重键改指针身份——不可比 TokenAccountant 实现不再 panic（#81）
+
+根因：UsedTokens 以接口值做去重 map 键（seen := map[TokenAccountant]struct{}）。
+Go 规定接口键的动态类型不可比（含 slice/map 字段的值类型，如带 []string
+label 的 Prometheus 记账器）时 map 读写直接运行期 panic——文档又明确邀请
+自定义 TokenAccountant 实现，此类实现经 BudgetHolder.BoundBudget() 进路由
+即炸。
+修法：去重键改由 accountantKey 生成「类型 + 身份」字符串，按动态类型分支：
+- 指针类（指针/chan/map/func/slice，覆盖 *Budget 等指针接收者实现）：
+  %T@%p 即指针身份，同一实例多次传入只计一次；
+- 其余（值类型实现）：%T@%#v 内容身份——reflect.Value.Pointer 对 struct
+  等非指针类同样 panic（本机已验证），值类型没有指针身份，等值即视为
+  同一记账器。
+同步更新 BudgetHolder/UsedTokens 注释口径。共享 *Budget 的指针身份去重
+语义不变（原 TestStageRouterUsedTokensSharedBudgetDedup 继续通过）。
+测试：新增 TestStageRouterUsedTokensIncomparableAccountant——含 []string
+字段的不可比值类型 TokenAccountant 经 BoundBudget 注入 4 条链：已验证
+修前该用例在 seen[acc] 处 panic，修后不 panic、等值去重只计一次
+（40 而非 120）、不同值各计一次（55）。
+
+### 修复：流式观测/计量/端口面四连修（#80 #86 #87 #88）
+
+根因：wrap/fit.go observeUsage 只在错误路径手动 sr.Close()、正常 EOF 直接
+return，违反 eino「reader 必须恰好 Close 一次（EOF 后也必须 Close）」契约；
+内层流经 Copy 扇出（eino callbacks/ADK 分发形态）时子流不 Close 则父流
+closedNum 永不收口，副本链分片滞留。修法：EOF 分支补 sr.Close() 且先关
+内层再关外层（w.Close 的 EOF 可见性建立 happens-before，消费方可无竞态
+断言契约）；Close 不幂等（裸 Pipe 流 double-close 会 panic），故每条退出
+路径显式恰好关一次、不用 defer 兜底。修此问题时另暴露并修复同函数一处
+判反潜伏 bug：w.Send 返回值是 closed（true=消费端已关），原 !w.Send 在
+投递成功时退出且不关外层——只透传首块、外层永无 EOF，消费方第二帧起
+挂死；因无测试消费过 FitModel 流输出而潜伏至今。补 Copy(2) 扇出契约测试。
+（issue 中同类 agent/agentrun.go 一处在 agent 仓，需另行修复。）
+根因：FailoverModel/FitModel/ContinueModel/RateModel 均未实现
+components.Checker（IsCallbacksEnabled），compose 认为组件「不会自己发
+回调」，在节点外再注入一轮 OnStart/OnEnd——内层模型自燃回调 + 节点级
+注入双发，一次调用产出两条 usage 记录，预算/成本双计（RawModelWithFailover
+→ ReAct/compose 图内必现）。修法：单内层装饰器转发
+components.IsCallbacksEnabled(inner)；FailoverModel 链上任一链节启用即
+true（对齐 eino ADK failover proxy 模式）。补 compose 图真跑回归测试
+（未修复时实测 2 条记录：StubOpenAI 自燃 + FailoverModel 节点注入）。
+根因：eino-ext 流式真实帧是 *model.CallbackOutput（acl/openai 每 chunk
+sw.Send(&model.CallbackOutput{Message, Config, TokenUsage})），经
+OnEndWithStreamOutput 直达 DrainStreamUsage；#70 修复只在 Message 分支
+提取 finish，CallbackOutput 分支漏掉——最主流帧形态上 finish_reason 恒
+空，length 截断在流式观测面不可见。修法：CallbackOutput 分支补
+t.Message.ResponseMeta.FinishReason 提取，两分支经 finishReasonOf 单
+源化；补 CallbackOutput 帧形态断言（含 Message 帧对照组）。
+根因：WithBreaker 无 nil 防御，直接 c.breakers = b 覆盖 NewChain 装的
+缺省 NewBreakers，首次 Complete 在 c.breakers.Allow 空指针 panic；同构造
+器兄弟选项 WithClassifier 显式判 nil、WithBudget/WithTracker 使用点判
+nil，唯独 WithBreaker 两头不防。修法：nil = 未设置（保留缺省），与
+WithClassifier 同纪律（Breakers 无禁用态，本选项不存在「显式禁用」语
+义）；补 nil/非 nil 两路测试（非 nil 路用 WithConsecutiveFailures(1) 钉
+自定义熔断器真实接管）。
+
+- 构建：oekit 依赖地板追平——github.com/oekit/concurrency@v0.52.0 github.com/oekit/logx@v0.16.0（跨 org 地板波 reverse_floors）
+- 构建：依赖地板对齐——pkg → v0.61.4
+- 构建：依赖地板对齐——pkg → v0.61.3
+- 构建：解决 go.sum 冲突（rebase 时同 module 两版本取高者）
+- 构建：解决 go.mod 地板冲突（rebase 时同 module 两行版本取高者）
+- 构建：依赖地板对齐——pkg → v0.61.2
+- 构建：依赖地板对齐——pkg v0.60.0 → v0.61.1
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/pkg v0.89.1
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/pkg` | `v0.89.0` | `v0.89.1` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/pkg v0.89.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/pkg` | `v0.88.1` | `v0.89.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/concurrency v0.55.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/concurrency` | `v0.54.0` | `v0.55.0` |
+| `github.com/oekit/logx` | `v0.18.0` | `v0.19.0` |
+| `github.com/oekit/pkg` | `v0.87.0` | `v0.88.1` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/concurrency v0.54.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/concurrency` | `v0.52.0` | `v0.54.0` |
+| `github.com/oekit/logx` | `v0.16.0` | `v0.18.0` |
+| `github.com/oekit/pkg` | `v0.85.0` | `v0.87.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/concurrency v0.52.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/concurrency` | `v0.51.0` | `v0.52.0` |
+| `github.com/oekit/logx` | `v0.15.1` | `v0.16.0` |
+| `github.com/oekit/pkg` | `v0.82.0` | `v0.85.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/pkg v0.85.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/pkg` | `v0.84.0` | `v0.85.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+- 杂务(deps)：三方依赖全量升级到最新（2026-12-20）
+
+- .
+由三方依赖升至最新兼容版 + go mod tidy 生成；本地 go build/vet/test 全绿。
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/pkg v0.84.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/pkg` | `v0.83.0` | `v0.84.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/concurrency v0.51.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/concurrency` | `v0.49.0` | `v0.51.0` |
+| `github.com/oekit/pkg` | `v0.79.0` | `v0.83.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/concurrency v0.51.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/concurrency` | `v0.48.0` | `v0.51.0` |
+| `github.com/oekit/pkg` | `v0.79.0` | `v0.82.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/pkg v0.46.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/pkg` | `v0.45.0` | `v0.46.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG 条目（版本段由下次发版的 `prewrite` 生成）。
+
+- 杂务(modernize)：sort.* → slices.*/min-max 内建——吃 Go 1.21+ 标准库，零行为变化
+- 杂务(deps)：依赖地板追到最新——github.com/oagentkit/textx v0.10.7
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oagentkit/textx` | `v0.10.6` | `v0.10.7` |
+| `github.com/oekit/concurrency` | `v0.31.1` | `v0.31.2` |
+| `github.com/oekit/logx` | `v0.9.0` | `v0.9.1` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG 条目（版本段由下次发版的 `prewrite` 生成）。
+
+- 杂务(deps)：依赖地板追到最新——github.com/oagentkit/textx v0.10.6
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oagentkit/textx` | `v0.10.5` | `v0.10.6` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG 条目（版本段由下次发版的 `prewrite` 生成）。
+
+- 杂务(deps)：依赖地板追到最新——基座 v0.38.0/v0.29.0/v0.8.11 + 矩阵 tier0 新 tag（按本仓依赖取齐）
+
+发版时刻地板时效门禁要求追平。
+兼容性实测：go build / go vet / go test -race -count=1 ./... 全绿，go mod tidy -diff 无漂移。
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/logx v0.8.10
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/logx` | `v0.8.9` | `v0.8.10` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG 条目（版本段由下次发版的 `prewrite` 生成）。
+
+- 杂务(deps)：依赖地板追到最新——concurrency v0.28.4 / logx v0.8.9（按本仓依赖取齐）
+
+oekit 基座 v0.28.4 / v0.8.9 落地，发版时刻地板时效门禁要求追平（matrix-tools#188 发版链）。
+兼容性实测：go build / go vet / go test -race -count=1 ./... 全绿，go mod tidy -diff 无漂移。
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/pkg v0.37.4
+
+pkg v0.37.4（httpjson NormalizeBaseURL scheme 大小写归一 #239 + refresh_versions）落地，地板同步追平（matrix-tools#188 发版链）。
+兼容性实测：go build / go vet / go test -race -count=1 ./... 全绿，go mod tidy -diff 无漂移。
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/logx v0.8.6
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/logx` | `v0.8.5` | `v0.8.6` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG 条目（版本段由下次发版的 `prewrite` 生成）。
+
+- 杂务(build)：补统一 Makefile——本地 ci 门禁与共享 CI 同口径（agentkit#138）
+
 ## [v0.27.4] — 2026-12-12
 
 - 杂务(deps)：依赖地板追到最新——github.com/oekit/concurrency v0.49.0

@@ -9,7 +9,7 @@ require (
 	github.com/oagentkit/textx v0.16.0
 	github.com/oekit/concurrency v0.55.0
 	github.com/oekit/logx v0.19.0
-	github.com/oekit/pkg v0.89.0
+	github.com/oekit/pkg v0.89.1
 	go.opentelemetry.io/otel v1.48.0
 	go.opentelemetry.io/otel/sdk v1.48.0
 	go.opentelemetry.io/otel/trace v1.48.0
