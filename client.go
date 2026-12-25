@@ -19,6 +19,7 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"time"
@@ -341,6 +342,12 @@ func (c *Client) generateFitted(ctx context.Context, stage string, msgs []*schem
 	pol := c.retryPolicy()
 	out, attempts, err := c.generateRetry(ctx, stage, msgs, pol)
 	if err != nil {
+		// 预算闸不是「调用失败」：没有调用发生，重试次数也无从谈起。
+		// 原样上抛（形态由 budgetExhausted 单源产出，哨兵可 errors.Is 判）——
+		// 套上「调用失败（已重试 N 次）」既不真实，又把闸门的结论埋进通用文案。
+		if errors.Is(err, port.ErrBudgetExhausted) {
+			return nil, err
+		}
 		return nil, fmt.Errorf("llm: %s 调用失败（已重试 %d 次）: %w", stage, max(attempts-1, 0), err)
 	}
 	return out, nil
@@ -390,15 +397,15 @@ type retryPolicy struct {
 // 不再按 policy 上限谎报）。
 
 // budgetGate 调用前预算闸（Client 路径补齐；此前 Generate/GenerateJSON 全路径
-// 无闸——预算耗尽仍发起 provider 调用、事后扣减等于没有预算）。判定与文案
-// 与 resilient.go 的链路前判定逐字同口径；哨兵复用 port.ErrBudgetExhausted
-// （与 port.Chain.budgetGate 同源），宿主 errors.Is 可编程分流。budget 未绑定
-// 时闸常开。
+// 无闸——预算耗尽仍发起 provider 调用、事后扣减等于没有预算）。判定与 resilient.go
+// / rawmodel.go 的链路前判定同口径；错误形态由 budgetExhausted 单源产出（哨兵
+// port.ErrBudgetExhausted + llm 口径文案），宿主 errors.Is 可编程分流。
+// budget 未绑定时闸常开。
 func (c *Client) budgetGate(stage string) error {
 	if c.Budget == nil || c.Budget.Remaining() > 0 {
 		return nil
 	}
-	return fmt.Errorf("%w（stage=%s，已用 %d）", port.ErrBudgetExhausted, stage, c.Budget.Used())
+	return budgetExhausted(stage, c.Budget.Used())
 }
 func (c *Client) generateRetry(ctx context.Context, stage string, msgs []*schema.Message, pol retryPolicy) (*schema.Message, int, error) {
 	// Client 侧已配置任一遥测出口（OnUsage / OnUsageDetailed，llm#132 起两者
@@ -654,6 +661,11 @@ func (c *Client) generateJSONFitted(ctx context.Context, stage string, msgs []*s
 		callMsgs = fitted
 		resp, attempts, err := c.generateRetry(ctx, stage, callMsgs, pol)
 		if err != nil {
+			// 预算闸同上：原样上抛，不套「调用失败」通用文案（attempts=0 时
+			// 那句文案会渲染成「已重试 -1 次」——没有调用发生，何来的重试）。
+			if errors.Is(err, port.ErrBudgetExhausted) {
+				return err
+			}
 			return fmt.Errorf("llm: %s 调用失败（已重试 %d 次）: %w", stage, attempts-1, err)
 		}
 		raw := jsonrepair.ExtractJSON(resp.Content)

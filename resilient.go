@@ -410,7 +410,7 @@ func (r *Resilient) walkChain(ctx context.Context, stage string, try func(p Prov
 		return nil, err
 	}
 	if r.Budget != nil && r.Budget.Remaining() <= 0 {
-		return nil, fmt.Errorf("llm: %s 任务 token 预算已耗尽（%d）", stage, r.Budget.Used())
+		return nil, budgetExhausted(stage, r.Budget.Used())
 	}
 
 	var attempts []Attempt
@@ -439,7 +439,7 @@ func (r *Resilient) walkChain(ctx context.Context, stage string, try func(p Prov
 func (r *Resilient) stepChain(ctx context.Context, stage string, p Provider, idx int, try func(p Provider) error) (done bool, att *Attempt, skipped bool, fatal error) {
 	// 预算逐 provider 复查：截断记账后本链内仍会继续烧，越早短路越省钱
 	if r.Budget != nil && r.Budget.Remaining() <= 0 {
-		return false, nil, false, fmt.Errorf("llm: %s 任务 token 预算已耗尽（%d）", stage, r.Budget.Used())
+		return false, nil, false, budgetExhausted(stage, r.Budget.Used())
 	}
 	// 熔断中的模型直接跳过（不记录为 attempt——没真正尝试）
 	gen, ok := r.breakers.Allow(ctx, p.ModelName())
