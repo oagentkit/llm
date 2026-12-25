@@ -2,6 +2,97 @@
 
 > 本文件由 `matrix-tools/scripts/gen_changelogs.py` 从 git 历史生成，按 tag 切段、取每段内的 conventional commit 渲染。
 
+## [v0.28.1] — 2026-12-25
+
+### 修复(llm)：预算耗尽的错误形态与失败分类收成单源
+
+背景
+llm#294（2026-12-24，#294）已给 Client 路径补上调用前预算闸，并引入哨兵
+port.ErrBudgetExhausted。但哨兵只接进了 Client 一条路径——本次把它补齐：
+同一判定此前有三种错误形态。
+现象
+「预算耗尽」这个判定在 llm 根包有四处闸，产出三种错误：
+| 闸 | 位置 | 错误形态 | errors.Is(err, port.ErrBudgetExhausted) |
+|---|---|---|---|
+| Client.Generate / GenerateJSON | client.go:401 | port: 任务 token 预算已耗尽（stage=%s，已用 %d） | ✅ |
+| Resilient 降级链入口 | resilient.go:413 | llm: %s 任务 token 预算已耗尽（%d） | ❌ |
+| Resilient 逐 provider 复查 | resilient.go:442 | 同上 | ❌ |
+| 裸模型计量层（ADK/ReAct 走的正是这条） | rawmodel.go:189 | 同上 | ❌ |
+宿主若按 errors.Is(err, port.ErrBudgetExhausted) 分流（这是 #294 引入哨兵的
+初衷），在**降级链**与**裸模型**两条路径上判不出来 ⇒ 「预算耗尽」被当成普通
+失败（可重试 / 换模型）：闸门只拦住了那一轮 provider 调用，结论传不出去，
+宿主接着重试或切下一环继续走。
+更糟的是失败分类：ClassifyLLMError 的 default 分支返回 Retryable:true，
+预算耗尽被判成**可重试**（预算不会自己 refill）；而且判定还取决于错误文案里
+的用量数字——used=429 被当成限速（可重试）、used=401 被当成鉴权失败（不可
+重试），同一判定随数字翻转。
+根因
+闸门是逐条加的，错误形态没有单源：#294 新增 Client 闸时用了自己的文案与
+包裹方式（哨兵 + port 口径），此前三处闸各自 fmt.Errorf（llm 口径、无哨兵）。
+「同一判定 ⇒ 同一错误形态」这条纪律没有落点可守。
+改了什么
+- budget.go：新增 budgetExhaustedError 与 budgetExhausted(stage, used)——
+  llm 根包各道闸的**唯一**错误构造点。文案是 llm 口径
+  「llm: <stage> 任务 token 预算已耗尽（<used>）」（与既有文案逐字一致），
+  Unwrap 出哨兵 port.ErrBudgetExhausted ⇒ 分类单源 + 文案单源。
+- client.go：budgetGate 改用 budgetExhausted；预算耗尽错误**不再套**
+  「调用失败（已重试 N 次）」通用文案，原样上抛——闸门拦下时根本没有调用
+  发生，那句文案既不真实，又把闸门的结论埋进通用包装。GenerateJSON 同理
+  （此前 attempts=0 时它会渲染成「已重试 -1 次」）。
+- resilient.go：walkChain / stepChain 两处闸改用 budgetExhausted。
+- rawmodel.go：meteredModel 的预算闸改用 budgetExhausted。
+- errors.go：ClassifyLLMError 新增哨兵判定 → 预算耗尽归 RetryHint{}
+  （不可重试），不再随用量数字翻转。
+判据与自证
+新增 budget_exhausted_test.go（3 条判据）：
+① TestBudgetExhaustedSameShapeAcrossGates——三道闸（Client / Resilient /
+   裸模型）产出同一种错误：哨兵可 errors.Is 判 + 文案逐字同形态；
+② TestResilientPerProviderBudgetGateSentinel——Resilient 逐 provider 复查
+   同样产出哨兵，且下一环的模型零调用；
+③ TestClassifyBudgetExhaustedNotRetryable——ClassifyLLMError 与
+   RetryableLLMError 对预算耗尽判不可重试。
+判据有牙齿（同一条判据指向修复前实现 origin/main 实测，3/3 全红）：
+| 判据 | 指向 origin/main | 修复后 |
+|---|---|---|
+| ① | 🔴 文案形态不符：llm: R1 调用失败（已重试 0 次）: port: 任务 token 预算已耗尽（stage=R1，已用 100） | 🟢 PASS |
+| ② | 🔴 环内复查不产出哨兵：llm: R1 任务 token 预算已耗尽（1） | 🟢 PASS |
+| ③ | 🔴 判成可重试：…port: 任务 token 预算已耗尽（stage=R1，已用 100） | 🟢 PASS |
+门禁（取数时刻 2026-12-25 09:0x CST，darwin/arm64）：
+- gofmt -l . 无输出；go vet ./... 通过；golangci-lint v2.14.0 run ./... → 0 issues；
+- go test ./... -race -count=1 全绿（llm / conformance / decision /
+  internal/fitkit / llmtest / obsx / port / wrap 8 个包 ok）；
+- 既有断言未受影响：#294 的 client_budget_gate_test.go（errors.Is 口径）与
+  rawmodel_test.go:137（裸模型文案逐字断言）均仍绿。
+未核验边界
+- 跨仓未联调：agent 仓 go.mod 钉 llm v0.28.0（当前 release），本改动尚未
+  打 tag，agent 要等下一个 llm 版本才拿到——「agent 侧拿到预算耗尽哨兵」这件事
+  未端到端验证。
+- port.Chain 的闸仍用 port 包自己的文案（「port: 任务 token 预算已耗尽
+  （已用 N）」）：哨兵同样可 errors.Is 判 ✓，但文案与 llm 根包不同形——
+  port 是更底层的窄接口层，它的闸没有 stage 概念，统一需改 port 侧签名，
+  本次未动。
+- 仅 darwin/arm64 实跑，linux 未验证；未跑 fuzz/benchmark。
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/pkg v0.90.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/pkg` | `v0.89.1` | `v0.90.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+- 杂务(fmt)：gofmt usage.go 字段对齐（修复 main CI Check formatting 红）
+
+PR #298 给 UsageRecord 加 CacheWriteTokens 时未重排字段对齐 ⇒ main CI Lint 的 Check formatting 判红。本次仅 gofmt -w usage.go，零行为改动。
+
+
 ## [v0.28.0] — 2026-12-24
 
 ### 新增(usage)：UsageRecord 透出 CacheWriteTokens——缓存写入与命中分列入账
