@@ -186,7 +186,7 @@ func (m *meteredModel) budgetGate() error {
 		return nil
 	}
 	if b.Remaining() <= 0 {
-		return fmt.Errorf("llm: %s 任务 token 预算已耗尽（%d）", m.stage, b.Used())
+		return budgetExhausted(m.stage, b.Used())
 	}
 	return nil
 }

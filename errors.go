@@ -6,6 +6,8 @@ import (
 	"strings"
 
 	openai "github.com/meguminnnnnnnnn/go-openai"
+
+	"github.com/oagentkit/llm/port"
 )
 
 // RetryHint 错误分类结果。
@@ -59,6 +61,14 @@ func ClassifyLLMError(err error) RetryHint {
 	// 本地模型超时（attempt ctx 的 DeadlineExceeded）不走这里——那是瞬态，
 	// 归 Retryable:true（#222 三轴判据①）。
 	if errors.Is(err, context.Canceled) {
+		return RetryHint{}
+	}
+	// 预算耗尽是**永久性**失败：预算不会自己 refill，重试只会让宿主在同一条
+	// 死路上再耗一轮。此前它落到下方 default 分支（Retryable:true）——还多一层
+	// 坑：判定取决于错误文案里的用量数字，used=429 被当成限速（可重试）、
+	// used=401 被当成鉴权失败（不可重试），同一判定随数字翻转。
+	// 哨兵 port.ErrBudgetExhausted 是这条判定的唯一依据（各道闸共用）。
+	if errors.Is(err, port.ErrBudgetExhausted) {
 		return RetryHint{}
 	}
 	// 结构化状态码优先：不受错误文案措辞影响
