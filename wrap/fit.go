@@ -116,9 +116,13 @@ func FitMessages(msgs []*schema.Message, limitChars int) ([]*schema.Message, Fit
 				}
 				cloned := *out[i] // 消息结构克隆替换：浅拷贝切片仍共享元素指针，直改会污染调用方
 				cloned.Content = toolPlaceholder
+				nl := llm.MsgRuneCount(&cloned) // 与计量单源同口径（含 ToolCalls/多模态，llm#308）
+				if nl >= l {
+					continue // 置换后不缩小（体量在不可截字段）：跳过，不记幽灵节省
+				}
 				out[i] = &cloned
-				sizes[i] = utf8.RuneCountInString(toolPlaceholder)
-				saved += l - sizes[i]
+				sizes[i] = nl
+				saved += l - nl
 				cleared++
 			}
 		}
@@ -148,13 +152,17 @@ func FitMessages(msgs []*schema.Message, limitChars int) ([]*schema.Message, Fit
 			// 本处两级递进需 L2 后真正入窗，否则 L3 会被这 ~20 rune 噪声无谓触发
 			keep := max(limitChars-(total-l)-32, 0)
 			if keep < l {
-				cloned := *out[longest]
-				cloned.Content = "\n" + textutil.TruncWithNote(out[longest].Content, keep, textutil.FitInputNote)
-				nl := utf8.RuneCountInString(cloned.Content)
-				total -= l - nl
-				sizes[longest] = nl
-				out[longest] = &cloned
-				truncated = true
+				// 截可计费文本体（Content + 多模态文本部件）并按 MsgRuneCount
+				// 回冲整条消息（llm#308）：只截 Content 却按整条消息冲账会产生
+				// 幽灵节省（报告已入窗、实发仍超限甚至变大）。
+				cloned := truncUserBody(out[longest], keep)
+				nl := llm.MsgRuneCount(cloned)
+				if nl < l { // 真实变小才应用；截不动（体量在不可截字段）交 L3/L4/如实报告
+					total -= l - nl
+					sizes[longest] = nl
+					out[longest] = cloned
+					truncated = true
+				}
 			}
 		}
 	}
@@ -162,13 +170,16 @@ func FitMessages(msgs []*schema.Message, limitChars int) ([]*schema.Message, Fit
 	// L3 病理态兜底：迭代截最大（非保护）工具结果直至入窗（或无工具结果可截）。
 	// 保护语义全级别一致：错误/提醒结果不参与截断——极端情形宁可超限报错，
 	// 也不丢模型自纠依据。
+	skipL3 := make([]bool, len(out))
 	for total > limitChars {
 		big := -1
 		for i, m := range out {
 			// 置换后必须变小（第八轮审计 C 级修复）：≤ 占位符长度的候选置换后
 			// 不缩反涨，选中即零进展死循环——小结果（"OK"/"done"级）不参与 L3
-			if m.Role == schema.Tool && !fitkit.IsProtectedResult(m.Content) && sizes[i] > phRunes &&
-				(big < 0 || sizes[i] > sizes[big]) {
+			if skipL3[i] || m.Role != schema.Tool || fitkit.IsProtectedResult(m.Content) || sizes[i] <= phRunes {
+				continue
+			}
+			if big < 0 || sizes[i] > sizes[big] {
 				big = i
 			}
 		}
@@ -183,7 +194,11 @@ func FitMessages(msgs []*schema.Message, limitChars int) ([]*schema.Message, Fit
 		} else {
 			cloned.Content = textutil.TruncWithNote(out[big].Content, keep, textutil.FitInputNote)
 		}
-		nl := utf8.RuneCountInString(cloned.Content)
+		nl := llm.MsgRuneCount(&cloned) // 与计量单源同口径（llm#308）
+		if nl >= l {
+			skipL3[big] = true // 截不动（体量在不可截字段）：换下一候选，防死循环
+			continue
+		}
 		total -= l - nl
 		sizes[big] = nl
 		out[big] = &cloned
@@ -260,6 +275,82 @@ func FitMessages(msgs []*schema.Message, limitChars int) ([]*schema.Message, Fit
 		res.Action = FitPass // 超限但无可裁对象（无 user 无工具结果），尽力直通
 	}
 	return out, res
+}
+
+// truncUserBody 截断 user 消息的可计费文本体（Content + 三组多模态文本部件）
+// 到 keep rune 内（llm#308）：Content 优先，剩余预算依次给文本部件；被截处
+// 用 TruncWithNote 留痕，预算耗尽后的后续部件文本清空（保留非文本部件壳）。
+// 与 llm.MsgRuneCount 同字段面——调用方用 MsgRuneCount(&cloned) 回冲 total，
+// 不再拿 Content 的 rune 数冒充整条消息尺寸。
+func truncUserBody(m *schema.Message, keep int) *schema.Message {
+	cloned := *m
+	remaining := keep
+	noted := false
+	if c := utf8.RuneCountInString(cloned.Content); c > 0 {
+		if c > remaining {
+			cloned.Content = "\n" + textutil.TruncWithNote(cloned.Content, remaining, textutil.FitInputNote)
+			remaining = 0
+			noted = true
+		} else {
+			remaining -= c
+		}
+	}
+	if len(cloned.MultiContent) > 0 {
+		// 克隆部件切片（不污染调用方）；MultiContent 的部件类型已废弃，
+		// 不显式命名、直接按字段截断。
+		cloned.MultiContent = append(cloned.MultiContent[:0:0], cloned.MultiContent...)
+		for i := range cloned.MultiContent {
+			tp := &cloned.MultiContent[i].Text
+			if *tp == "" {
+				continue
+			}
+			n := utf8.RuneCountInString(*tp)
+			if n <= remaining {
+				remaining -= n
+				continue
+			}
+			if !noted {
+				*tp = textutil.TruncWithNote(*tp, max(remaining, 0), textutil.FitInputNote)
+				noted = true
+				remaining = 0
+				continue
+			}
+			*tp = ""
+		}
+	}
+	cloned.UserInputMultiContent, remaining, noted = truncPartTexts(cloned.UserInputMultiContent,
+		func(p *schema.MessageInputPart) *string { return &p.Text }, remaining, noted)
+	cloned.AssistantGenMultiContent, _, _ = truncPartTexts(cloned.AssistantGenMultiContent,
+		func(p *schema.MessageOutputPart) *string { return &p.Text }, remaining, noted)
+	return &cloned
+}
+
+// truncPartTexts 按剩余预算截断一组多模态部件的文本字段，返回克隆切片、
+// 剩余预算与是否已写过留痕注记（整条消息只写一次注记；预算耗尽后的文本清空）。
+func truncPartTexts[T any](parts []T, text func(*T) *string, budget int, noted bool) ([]T, int, bool) {
+	if len(parts) == 0 {
+		return parts, budget, noted
+	}
+	out := append([]T(nil), parts...)
+	for i := range out {
+		tp := text(&out[i])
+		if tp == nil || *tp == "" {
+			continue
+		}
+		n := utf8.RuneCountInString(*tp)
+		if n <= budget {
+			budget -= n
+			continue
+		}
+		if !noted {
+			*tp = textutil.TruncWithNote(*tp, max(budget, 0), textutil.FitInputNote)
+			noted = true
+			budget = 0
+			continue
+		}
+		*tp = ""
+	}
+	return out, budget, noted
 }
 
 // runeTotal/msgRunes 的计量单源 = llm.MsgRuneCount（llm#187）：Content 之外，
