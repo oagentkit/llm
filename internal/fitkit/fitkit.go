@@ -93,11 +93,18 @@ func IsProtectedResult(content string) bool {
 // 工具结果（无所属 assistant 轮）不入组——保守不清理。
 func ToolGroups(msgs []*schema.Message) (groups [][]int) {
 	for i := 0; i < len(msgs); {
+		// nil 元素显式跳过（与 GroupProtected / CoalesceDropNotes / root fitInput
+		// 全链同款，llm#306）：调用方消息列可含 nil 占位，直接解引用会把 panic
+		// 带给宿主。
+		if msgs[i] == nil {
+			i++
+			continue
+		}
 		if msgs[i].Role == schema.Assistant && len(msgs[i].ToolCalls) > 0 {
 			start := i
 			i++
 			var g []int
-			for i < len(msgs) && msgs[i].Role == schema.Tool {
+			for i < len(msgs) && msgs[i] != nil && msgs[i].Role == schema.Tool {
 				g = append(g, i)
 				i++
 			}
