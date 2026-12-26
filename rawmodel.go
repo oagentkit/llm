@@ -209,19 +209,39 @@ func (m *meteredModel) forwardStream(ctx context.Context, src *schema.StreamRead
 		finish string
 	)
 	var (
-		content strings.Builder
-		usage   *schema.TokenUsage
+		content   strings.Builder
+		usage     *schema.TokenUsage
+		toolCalls []schema.ToolCall
+		// partTexts 三组多模态文本部件的文本汇总（估算字段面；合成消息用
+		// AssistantGenMultiContent 承载，estimateMsgTokens 对各组文本部件同口径）。
+		partTexts []schema.MessageOutputPart
 	)
 	accountSuccess := func() {
 		once.Do(func() {
-			m.client.accountTokens(m.stage, input, &schema.Message{
-				Role:    schema.Assistant,
-				Content: content.String(),
+			outMsg := &schema.Message{
+				Role:                     schema.Assistant,
+				Content:                  content.String(),
+				AssistantGenMultiContent: partTexts,
 				ResponseMeta: &schema.ResponseMeta{
 					Usage:        usage,
 					FinishReason: finish,
 				},
-			}, telemetry)
+			}
+			if len(toolCalls) > 0 {
+				// 流式工具调用参数分片按 eino 合并口径合成（同 Index 拼接参数、
+				// 无 Index 的帧保持独立）——合成出账消息须带 ToolCalls，估算单源
+				// estimateMsgTokens 才会把工具名 + 参数 JSON 计入 completion
+				// （llm#309：此前只搬 Content，tool-heavy 流式会话系统性漏计）。
+				if merged, err := schema.ConcatMessages([]*schema.Message{{
+					Role:      schema.Assistant,
+					ToolCalls: toolCalls,
+				}}); err == nil && merged != nil {
+					outMsg.ToolCalls = merged.ToolCalls
+				} else {
+					outMsg.ToolCalls = toolCalls // 分片元数据冲突时退回原片累加，估算照计
+				}
+			}
+			m.client.accountTokens(m.stage, input, outMsg, telemetry)
 		})
 	}
 	accountFailure := func() {
@@ -233,6 +253,26 @@ func (m *meteredModel) forwardStream(ctx context.Context, src *schema.StreamRead
 		func(chunk *schema.Message) (*schema.Message, error) {
 			if chunk != nil {
 				content.WriteString(chunk.Content)
+				if len(chunk.ToolCalls) > 0 {
+					toolCalls = append(toolCalls, chunk.ToolCalls...)
+				}
+				// 三组多模态字段的文本部件同样累计（estimateMsgTokens 字段面，
+				// llm#309）：非文本部件（图片/音频）本地不计，由 provider usage 兜底。
+				for _, p := range chunk.MultiContent {
+					if p.Text != "" {
+						partTexts = append(partTexts, schema.MessageOutputPart{Type: schema.ChatMessagePartTypeText, Text: p.Text})
+					}
+				}
+				for _, p := range chunk.UserInputMultiContent {
+					if p.Text != "" {
+						partTexts = append(partTexts, schema.MessageOutputPart{Type: schema.ChatMessagePartTypeText, Text: p.Text})
+					}
+				}
+				for _, p := range chunk.AssistantGenMultiContent {
+					if p.Text != "" {
+						partTexts = append(partTexts, schema.MessageOutputPart{Type: schema.ChatMessagePartTypeText, Text: p.Text})
+					}
+				}
 				if chunk.ResponseMeta != nil {
 					if chunk.ResponseMeta.Usage != nil {
 						usage = chunk.ResponseMeta.Usage
