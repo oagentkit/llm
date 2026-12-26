@@ -623,32 +623,27 @@ func sameModelRetryable(hint RetryHint, err error) bool {
 	return hint.Retryable
 }
 
-// isNilModel 判断模型是否为 nil（含包装在接口里的 typed nil 指针）。
-func isNilModel(m model.BaseChatModel) bool {
-	if m == nil {
+// isNilValue 接口值的 nil 判定（含包装在接口里的 typed nil 指针）——家族
+// 装饰器/注册面共用单源（llm#140/#310/#312）：只判 `v == nil` 会放行
+// typed-nil，调用期在 nil 接收者上解引用 panic 进调用方 goroutine。
+func isNilValue(v any) bool {
+	if v == nil {
 		return true
 	}
-	v := reflect.ValueOf(m)
-	switch v.Kind() {
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
 	case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Interface, reflect.Func:
-		return v.IsNil()
+		return rv.IsNil()
 	}
 	return false
 }
 
+// isNilModel 判断模型是否为 nil（含包装在接口里的 typed nil 指针）。
+func isNilModel(m model.BaseChatModel) bool { return isNilValue(m) }
+
 // isNilProvider 判断 Provider 是否为 nil（含包装在接口里的 typed nil 指针，
 // 如 (*OpenAIProvider)(nil)——其方法内解引用字段会 panic，构造期就得拦下）。
-func isNilProvider(p Provider) bool {
-	if p == nil {
-		return true
-	}
-	v := reflect.ValueOf(p)
-	switch v.Kind() {
-	case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Interface, reflect.Func:
-		return v.IsNil()
-	}
-	return false
-}
+func isNilProvider(p Provider) bool { return isNilValue(p) }
 
 func (r *Resilient) rememberModel(name string) {
 	r.mu.Lock()

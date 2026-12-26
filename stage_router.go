@@ -38,11 +38,11 @@ type StageRouter struct {
 }
 
 // NewStageRouter 创建阶段路由器（def = 未命中阶段的缺省 Generator）。
-// def 为 nil panic——构造期配置错误尽早暴露（与 toolprior.Table.Add 同纪律），
-// 运行期才炸的 nil 难排查。
+// def 为 nil（含 typed-nil，isNilValue 判据，llm#312）panic——构造期配置错误
+// 尽早暴露（与 toolprior.Table.Add 同纪律），运行期才炸的 nil 难排查。
 func NewStageRouter(def Generator) *StageRouter {
-	if def == nil {
-		panic("llm: NewStageRouter def 不能为 nil")
+	if isNilValue(def) {
+		panic("llm: NewStageRouter def 不能为 nil（含 typed-nil）")
 	}
 	return &StageRouter{def: def}
 }
@@ -53,9 +53,13 @@ func NewStageRouter(def Generator) *StageRouter {
 // 未命中阶段并**压过构造时的 def**（配置驱动装配 sr.Use(cfg.Stage, gen) 在
 // Stage 字段缺省为空串时路由错配零信号），与「构造期配置错误尽早暴露」的
 // nil def panic 纪律相反。要全局兜底语义请配 NewStageRouter 的 def。
+//
+// nil 防御用 isNilValue（typed-nil 感知，llm#312）：接口只判 gen == nil 会让
+// (*llm.Client)(nil) 之类 typed-nil 注册通过、首次调用在 nil 接收者上 panic
+// ——恰是注册期拦截要防的「运行期才炸」形态。
 func (r *StageRouter) Use(stage string, gen Generator) {
-	if gen == nil {
-		panic("stage_router: Use 拒绝 nil Generator（与 New 的 nil def 同纪律——运行期才炸的 nil 难排查）")
+	if isNilValue(gen) {
+		panic("stage_router: Use 拒绝 nil Generator（含 typed-nil；与 New 的 nil def 同纪律——运行期才炸的 nil 难排查）")
 	}
 	if stage == "" {
 		panic("stage_router: Use 拒绝空 stage（空串前缀会静默接管全部未命中阶段并压过 def——全局兜底请配 NewStageRouter 的 def）")
