@@ -31,15 +31,48 @@ const GroupDropMarker = "microcompact-group"
 // 组合计不大于注记长度的轮组丢了白丢）。
 var GroupNoteRunes = utf8.RuneCountInString(GroupDropNote)
 
+// isGroupDropNote 判定消息是否为 L4 整组丢弃产生的注记（llm#313）：只认
+// assistant 角色 + 注记模板形态（单组丢弃注记原文，或合并汇总注记
+// "[早期 N 轮工具调用已整体丢弃以适配上下文窗口：microcompact-group]"）。
+// 此前按 strings.Contains(Content, GroupDropMarker) 识别、不区分 Role 与
+// 来源——复述/引用历史注记的普通 assistant 消息会被当注记并入 run 整条删除。
+func isGroupDropNote(m *schema.Message) bool {
+	if m == nil || m.Role != schema.Assistant {
+		return false
+	}
+	if m.Content == GroupDropNote {
+		return true
+	}
+	const prefix = "[早期 "
+	const suffix = " 轮工具调用已整体丢弃以适配上下文窗口：" + GroupDropMarker + "]"
+	if len(m.Content) < len(prefix)+len(suffix) ||
+		!strings.HasPrefix(m.Content, prefix) || !strings.HasSuffix(m.Content, suffix) {
+		return false
+	}
+	num := m.Content[len(prefix) : len(m.Content)-len(suffix)]
+	if num == "" {
+		return false
+	}
+	for i := 0; i < len(num); i++ {
+		if num[i] < '0' || num[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // CoalesceDropNotes 把相邻的整组丢弃注记合并为一条汇总注记，返回收短后的
 // 消息列与节省的 rune 数（0 = 无相邻注记可并）。注记自身占位不是免费的：
 // 丢弃轮多时注记合计可能吃满剩余预算（15×41 rune ≈ 一轮中参数），合并是
 // 纯汇总——只影响注记形态，不触碰任何工具轮，保护语义不变。
+//
+// run 只认真正的丢弃注记（isGroupDropNote）：复述注记文案的普通消息
+// （如 assistant 引用历史注记）不得并入、不得被替换删除（llm#313）。
 func CoalesceDropNotes(msgs []*schema.Message) ([]*schema.Message, int) {
 	type seg struct{ start, count int }
 	var runs []seg
 	for i, m := range msgs {
-		if m == nil || !strings.Contains(m.Content, GroupDropMarker) {
+		if !isGroupDropNote(m) {
 			continue
 		}
 		if n := len(runs); n > 0 && runs[n-1].start+runs[n-1].count == i {
