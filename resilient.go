@@ -14,6 +14,7 @@ package llm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
@@ -23,6 +24,8 @@ import (
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
 	"github.com/oekit/concurrency/breaker"
+
+	"github.com/oagentkit/llm/port"
 )
 
 // Generator LLM 生成接口：*Client 与 *Resilient 都满足，调用方无感切换。
@@ -451,7 +454,10 @@ func (r *Resilient) stepChain(ctx context.Context, stage string, p Provider, idx
 		r.breakers.Failure(ctx, p.ModelName(), gen)
 		return false, &Attempt{Provider: p.Name(), Model: p.ModelName(), Err: fmt.Errorf("provider.Model() 为 nil")}, false, nil
 	}
-	done, att = r.tryProvider(ctx, stage, p, idx, gen, try)
+	done, att, fatal = r.tryProvider(ctx, stage, p, idx, gen, try)
+	if fatal != nil {
+		return false, att, false, fatal
+	}
 	if done {
 		return true, nil, false, nil
 	}
@@ -474,20 +480,45 @@ func chainExhaustedError(stage string, attempts []Attempt, breakerSkipped int) e
 }
 
 // tryProvider 单次链上尝试：成功收口 / 失败记账 + OnFallback。
-// done=true 表示全链成功可返回；att 为需并入 attempts 的失败记录（成功时 nil）。
-func (r *Resilient) tryProvider(ctx context.Context, stage string, p Provider, idx int, gen uint64, try func(p Provider) error) (done bool, att *Attempt) {
+// done=true 表示全链成功可返回；att 为需并入 attempts 的失败记录（成功时 nil）；
+// fatal 非 nil 表示全链中止（预算耗尽等全局闸门事件，调用方不得再试下一环）。
+//
+// 熔断计量的是**模型健康**：本地/门禁类失败（llm#307）不计 Failure——
+//   - 预算耗尽（port.ErrBudgetExhausted）：全局预算事件，Abandon 腾出探测位
+//     后按 fatal 全链中止（与 walkChain/stepChain 入口闸同口径）；
+//   - fitInput 本地收敛失败（context too long）：输入形态与该 Provider 窗口
+//     配置的失配，模型一次都没被调用——Abandon 腾位、不发 OnFallback，仅记
+//     Attempt 交链上下一环。健康模型零调用零失败不得被这类失败熔断。
+func (r *Resilient) tryProvider(ctx context.Context, stage string, p Provider, idx int, gen uint64, try func(p Provider) error) (done bool, att *Attempt, fatal error) {
 	start := time.Now()
 	err := try(p)
 	if err == nil {
 		r.breakers.Success(p.ModelName(), gen)
 		r.rememberModel(p.ModelName())
-		return true, nil
+		return true, nil, nil
 	}
 	if ctx.Err() != nil {
 		// 用户主动中止：结果未知，走 Abandon（解除半开探测占位、不计失败
 		// 统计——Failure 曾让连续 3 次用户取消把模型熔断 5 分钟）
 		r.breakers.Abandon(p.ModelName(), gen)
-		return false, nil
+		return false, nil, nil
+	}
+	// 预算耗尽：全局闸门事件，不是模型健康失败（llm#307）——Abandon 释放
+	// 本次放行的探测位、不记 Failure，全链 fatal 中止（与入口闸同口径）。
+	if errors.Is(err, port.ErrBudgetExhausted) {
+		r.breakers.Abandon(p.ModelName(), gen)
+		return false, nil, err
+	}
+	// 本地输入拟合失败（context too long）：输入形态与该 Provider 窗口配置
+	// 的失配，模型一次都没被调用——不是模型健康失败。不记 Failure、不发
+	// OnFallback（观测面不把本地门禁误报成降级切换），仅记 Attempt 交下一环。
+	if _, ok := errors.AsType[*errLocalFitInput](err); ok {
+		r.breakers.Abandon(p.ModelName(), gen)
+		att = &Attempt{
+			Provider: p.Name(), Model: p.ModelName(),
+			Err: err, Duration: time.Since(start),
+		}
+		return false, att, nil
 	}
 	// 真实模型失败：配对 Failure（含半开探测占位的解除）
 	r.breakers.Failure(ctx, p.ModelName(), gen)
@@ -503,7 +534,7 @@ func (r *Resilient) tryProvider(ctx context.Context, stage string, p Provider, i
 		}
 		r.OnFallback(p.ModelName(), to, stage, err.Error())
 	}
-	return false, att
+	return false, att, nil
 }
 
 // tryOneProvider 单 Provider 内部：复制 msgs（防 fitInput 污染调用方）→
@@ -519,10 +550,19 @@ func (r *Resilient) prepare(p Provider, msgs []*schema.Message) (*Client, []*sch
 	c := r.buildClient(p)
 	fitted, err := c.fitInput(msgsCopy)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, &errLocalFitInput{err: err}
 	}
 	return c, fitted, nil
 }
+
+// errLocalFitInput 本地输入拟合失败（context too long）的类型化载体：
+// 与模型健康无关——tryProvider 据此跳过熔断 Failure 与 OnFallback，仅记
+// Attempt（llm#307）。Unwrap 保留原始错误链（errors.Is/As 与文案分类不变）。
+type errLocalFitInput struct{ err error }
+
+func (e *errLocalFitInput) Error() string { return e.err.Error() }
+
+func (e *errLocalFitInput) Unwrap() error { return e.err }
 
 // attemptTimeoutOf 提取 Provider 声明的单次尝试超时（未声明 = 0）。
 func attemptTimeoutOf(p Provider) time.Duration {
