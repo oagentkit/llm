@@ -89,6 +89,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // QuestionType 题型（System One 三原语）。
@@ -342,8 +343,14 @@ func (e *APIError) Error() string {
 	if msg == "" {
 		msg = strings.TrimSpace(e.Body)
 	}
+	// 300 字节片段上限按 rune 边界回退（llm#311）：此前直接 msg[:300] 会切进
+	// 多字节 rune 内部，中文响应体（判定面常见）错误文案尾部变非法 UTF-8 乱码。
 	if len(msg) > 300 {
-		msg = msg[:300] + "…"
+		cut := 300
+		for cut > 0 && !utf8.RuneStart(msg[cut]) {
+			cut--
+		}
+		msg = msg[:cut] + "…"
 	}
 	if msg == "" {
 		return fmt.Sprintf("decision: 端点返回 HTTP %d", e.Status)
