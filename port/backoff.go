@@ -93,7 +93,20 @@ func (c BackoffCurve) Delay(attempt int) time.Duration {
 	if c.IsRateLimit && c.MinDelay > 0 {
 		minDelay = min(c.MinDelay, ceil)
 	}
-	delay := max(base*time.Duration(1<<uint(attempt-1)), minDelay)
+	// 有界倍增（llm#304）：逐拍翻倍到 ceil 即停——旧写法 base*2^(attempt-1)
+	// 在高 attempt 下左移/乘法溢出，本已封顶的退避会跌回 Base。翻倍前先看
+	// 是否越过 ceil/2，避免 base·2 自身溢出。
+	delay := base
+	for i := 1; i < attempt && delay < ceil; i++ {
+		if delay > ceil/2 {
+			delay = ceil
+			break
+		}
+		delay *= 2
+	}
+	if minDelay > delay {
+		delay = minDelay
+	}
 	if delay >= ceil {
 		return c.Jitter.UpwardDuration(ceil)
 	}
