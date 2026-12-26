@@ -89,12 +89,12 @@ github.com/nikolalohinski/gonja v1.5.3 h1:GsA+EEaZDZPGJ8JtpeGN78jidhOlxeJROpqMT9
 github.com/nikolalohinski/gonja v1.5.3/go.mod h1:RmjwxNiXAEqcq1HeK5SSMmqFJvKOfTfXhkJv6YBtPa4=
 github.com/oagentkit/textx v0.17.0 h1:DvnOwJLS2lJT4K/e8VpdS1nMlh8dabGQiuFn/oYZfss=
 github.com/oagentkit/textx v0.17.0/go.mod h1:hy5LiA9oflAQ9ani8d/MW8NwTaU8pyxc4wmXMvlyybk=
-github.com/oekit/concurrency v0.55.1 h1:p1m/W64brh79BUnX5hSIKzdH24j/vCEpNRd+EZ+thmM=
-github.com/oekit/concurrency v0.55.1/go.mod h1:jZYMv9LMeazjwEjP1G+pk+qosTb3Gb3TsmbmUBdv+RE=
+github.com/oekit/concurrency v0.55.2 h1:+H3WN9kw0dePe9gXzVU6CmBw7HwqOG+m0ubt6SQkZRs=
+github.com/oekit/concurrency v0.55.2/go.mod h1:y62K1pQ65dGqZieL9/6M4wESH4n6o6h117n8/GC+ZyM=
 github.com/oekit/logx v0.19.1 h1:EavFkIs2b++tuyQp5lcvDwhMWf5NDBEzdGgPMncLg6Y=
 github.com/oekit/logx v0.19.1/go.mod h1:aIxiaegg9jzyvXhGXNcjq7ljAdVC2ERUCHqGN+thui0=
-github.com/oekit/pkg v0.91.0 h1:HyTAAbjzspJORstlAvCBT0FHBu8KpYf4NvKrZbX+Dgk=
-github.com/oekit/pkg v0.91.0/go.mod h1:Cr6sJpBX2a0gAIgLa32+NY69h/UZtuN6L1ZdXtP9upo=
+github.com/oekit/pkg v0.92.0 h1:g8sJHBS2ZeHmr7YmIvJylUo4eByNEs1AbyV1yVy2j8Q=
+github.com/oekit/pkg v0.92.0/go.mod h1:Cr6sJpBX2a0gAIgLa32+NY69h/UZtuN6L1ZdXtP9upo=
 github.com/onsi/ginkgo v1.6.0/go.mod h1:lLunBs/Ym6LB5Z9jYTR76FiuTmxDTDusOGeTQH+WWjE=
 github.com/onsi/ginkgo v1.8.0/go.mod h1:lLunBs/Ym6LB5Z9jYTR76FiuTmxDTDusOGeTQH+WWjE=
 github.com/onsi/gomega v1.5.0/go.mod h1:ex+gbHU/CVuBBDIJjb2X0qEXbFg53c61hWP/1CpauHY=
