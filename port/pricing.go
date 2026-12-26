@@ -76,6 +76,10 @@ const (
 	MatchExact MatchKind = "exact"
 	// MatchNormalized 归一化后命中（去部署前缀 / 去日期后缀）。
 	MatchNormalized MatchKind = "normalized"
+	// MatchManual 手工定价（RecordPriced / RecordPricedCached 显式给单价，
+	// 不经价表）：没有命中任何价表键（PriceKey 为空），与价表精确命中
+	// （MatchExact）区分（llm#305）。
+	MatchManual MatchKind = "manual"
 )
 
 // PriceLookup 查价结果：命中的键 + 命中方式。

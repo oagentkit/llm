@@ -49,9 +49,11 @@ type CostRecord struct {
 	// ModelSummary.UnpricedCalls：TotalCostUSD==0 且 UnpricedCalls>0
 	// ⇒ 成本口径不完整，不是「这个模型不要钱」。
 	PriceStatus PriceStatus
-	// PriceKey 命中的价表键（PricePriced 时非空；PriceUnpriced 时为空）。
+	// PriceKey 命中的价表键：价表命中（PriceMatched 为 exact / normalized）时
+	// 非空；手工定价（manual，显式给单价不经价表）与未定价（none）时为空。
 	PriceKey string
-	// PriceMatched 命中方式（exact / normalized；未命中为 none）。
+	// PriceMatched 命中方式（exact / normalized 价表命中；manual 手工定价；
+	// 未命中为 none）。manual 不宣称命中价表键——与 PriceKey 的契约不冲突。
 	PriceMatched MatchKind
 }
 
@@ -100,7 +102,7 @@ func (ct *CostTracker) RecordPricedCached(model, stage string, promptTokens, cac
 		CachedTokens:     clampCached(promptTokens, cachedTokens),
 		CostUSD:          price.CostOf(promptTokens, completionTokens),
 		PriceStatus:      PricePriced,
-		PriceMatched:     MatchExact,
+		PriceMatched:     MatchManual, // 显式单价不经价表：无命中键，不宣称为 exact
 	})
 }
 
