@@ -33,6 +33,8 @@ const (
 	MatchExact = port.MatchExact
 	// MatchNormalized 归一化后命中（去部署前缀 / 去日期后缀）。
 	MatchNormalized = port.MatchNormalized
+	// MatchManual 手工定价（显式给单价，不经价表；无价表命中键）。
+	MatchManual = port.MatchManual
 )
 
 // ErrPriceUnknown 价表里查不到该模型。
