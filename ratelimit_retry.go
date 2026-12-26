@@ -228,11 +228,13 @@ var _ components.Checker = (*RateLimitRetryModel)(nil)
 //	m := llm.WithRateLimitRetry(client.RawModel(),
 //	    llm.WithRetryAttempts(5), llm.WithRetryJitterRatio(0.25))
 //
-// inner 为 nil 时原样返回。缺省曲线 = bianque 生产实证形态（5 次尝试、2s
-// 基准、32s 封顶、0.25 单边向上抖动）；Retry-After 服务端建议经合理性钳制
-// 后优先采信（仅限流失败采信，与 Client.generateRetry 同门控）。
+// inner 为 nil（含包装在接口里的 typed-nil，与 Client.RawModel / FailoverModel /
+// meteredModel 同一 isNilModel 判据，llm#310）时原样返回 nil。缺省曲线 =
+// bianque 生产实证形态（5 次尝试、2s 基准、32s 封顶、0.25 单边向上抖动）；
+// Retry-After 服务端建议经合理性钳制后优先采信（仅限流失败采信，与
+// Client.generateRetry 同门控）。
 func WithRateLimitRetry(inner einomodel.BaseChatModel, opts ...RateLimitRetryOption) einomodel.BaseChatModel {
-	if inner == nil {
+	if isNilModel(inner) {
 		return nil
 	}
 	cfg := rateLimitRetryConfig{jitterRatio: -1}
