@@ -2,6 +2,100 @@
 
 > 本文件由 `matrix-tools/scripts/gen_changelogs.py` 从 git 历史生成，按 tag 切段、取每段内的 conventional commit 渲染。
 
+## [v0.28.2] — 2026-12-26
+
+### 修复(rawmodel)：流式收尾记账累计 ToolCalls 与多模态部件文本
+
+裸模型流式路径（v0.27.5 的 forwardStream 拉取式）合成出账消息只搬 Content：
+帧上的 ToolCalls（流式工具调用参数分片）与三组多模态文本部件全部丢弃，
+provider 无 usage 时 accountTokens 的估算分支只剩正文——tool-heavy 流式会话
+的 completion 估算/预算扣减系统性漏计。
+- convert 回调累计帧 ToolCalls，并按 Index 经 schema.ConcatMessages 合并
+  分片（无 Index 帧保持独立）；三组多模态文本部件文本汇总进合成消息
+  MultiContent（估算只读 part.Text，与 estimateMsgTokens 字段面单源）。
+- 合成消息带 ToolCalls/MultiContent 后走 accountTokens，估算单源恢复完整。
+- 新增 issue_309_test.go：单帧工具调用、按 Index 参数分片、多模态文本部件
+  三条回归（completion 估算与预算扣减均 ≥1500）。
+
+### 修复(wrap)：L2 截断多模态 user 消息按 MsgRuneCount 同源记账
+
+L2 此前只截 Content 并用 Content 的 rune 数冒充整条消息回冲 total：体量在
+多模态文本部件里的 user 消息被记成全量节省（幽灵节省）——L3/L4 不再触发，
+FitMessages 谎报已入窗，实发仍超限甚至变大（截断往空 Content 写了一个换行）。
+- L2 截断改为覆盖可计费文本体（Content + 三组多模态文本部件，部件切片克隆、
+  注记留痕），新尺寸用 llm.MsgRuneCount 同源计算；只有真实变小（nl < l）才
+  应用与回冲，截不动则交 L3/L4 或如实报告仍超限。
+- L1 置换与 L3 截断同步改用 MsgRuneCount 计节省（nl >= l 跳过，L3 加 skip
+  集防死循环），不再产生同类幽灵节省。
+- 新增 wrap/issue_308_test.go：探针形态、混合 Content+部件、L3 部件主导
+  不可截三条回归。
+
+### 修复(fitkit)：CoalesceDropNotes 只合并真正的丢弃注记，不再吞复述注记的消息
+
+run 识别此前用 strings.Contains(Content, GroupDropMarker) 且不看 Role/来源：
+复述或引用历史注记文案的普通 assistant 消息与真实注记相邻时被并入 run、
+整条替换成汇总注记——对话内容在窗口治理路径上静默消失。
+新增 isGroupDropNote：仅 assistant 角色且正文匹配注记模板（单组注记原文，
+或「[早期 N 轮工具调用已整体丢弃以适配上下文窗口：microcompact-group]」
+汇总形态）才算注记；CoalesceDropNotes 按它找相邻 run。补 fitkit 单测与
+wrap.FitMessages 复现场景回归。
+
+### 修复(decision)：APIError 文案 300 字节截断按 rune 边界回退
+
+APIError.Error() 在 len(msg)>300 时直接 msg[:300] 按字节切，中文响应体被
+切进多字节 rune 中间，错误文案尾部成为非法 UTF-8（日志/采集管道乱码）。
+保持 300 字节片段上限，切点用 utf8.RuneStart 回退到 rune 边界后再加省略号。
+新增 decision/issue_311_test.go 回归（中文 Body / 超长 Message / 短文案）。
+
+### 修复：typed-nil 感知的 nil 防御——WithRateLimitRetry 与 StageRouter (#310, #312)
+
+同根因：nil 防御只查接口 nil（inner == nil / gen == nil），typed-nil（接口
+非 nil、动态指针 nil）绕过拦截，首次调用在 nil 接收者上 panic 进调用方。
+- resilient.go 抽出共享 isNilValue(v any)（typed-nil 感知），isNilModel /
+  isNilProvider 委托它（行为不变，单源）。
+- WithRateLimitRetry 改用 isNilModel 判定：typed-nil 按 nil 档原样返回 nil
+  （与 Client.RawModel / FailoverModel / meteredModel 同判据）。
+- StageRouter.Use 与 NewStageRouter 改用 isNilValue：typed-nil Generator /
+  def 在注册/构造期 panic，与各自 nil 档同纪律。
+- 新增 issue_310_312_test.go 两条回归。
+
+### 修复(resilient)：本地/门禁失败不再计入模型熔断 Failure
+
+tryProvider 此前对一切非 ctx 错误一律 Failure + OnFallback：fitInput 超窗
+（模型零调用）与环内预算耗尽（全局闸门事件）都污染模型健康统计，3 次超窗
+输入即可把从未被调用过的健康模型熔断 5 分钟，预算事件还被误报成降级切换。
+- prepare 的 fitInput 失败用类型化 errLocalFitInput 包装（Unwrap 保留原链与
+  文案）；tryProvider 据此走 Abandon（释放探测位、不计失败）、跳过 OnFallback，
+  仅记 Attempt 交下一环。
+- errors.Is(err, port.ErrBudgetExhausted) 走 Abandon + fatal 全链中止（与
+  walkChain/stepChain 入口闸同口径）。
+- 补两条回归测试：超窗本地失败不熔断健康模型；环内预算耗尽不触发 OnFallback、
+  不污染熔断。
+
+### 修复(fitkit)：ToolGroups 跳过 nil 消息元素，修复 fitInput L4 路径 panic
+
+ToolGroups 是 fitInput 全链唯一漏判 nil 的一环：msgs[i].Role 直接解引用，
+调用方消息列含 nil 占位且输入超窗走到 L4 时 panic 进调用方 goroutine。
+循环内对 nil 元素 continue（与 GroupProtected/CoalesceDropNotes 同款），
+L4 组丢弃与其后收敛失败返回 context too long 可诊断错误。补 fitkit 与
+Client.Generate 两级回归测试。
+
+### 修复(port)：RecordPriced 使用独立匹配状态 MatchManual，修复与 PriceKey 契约冲突
+
+RecordPriced/RecordPricedCached 此前写入 PricePriced + MatchExact 但 PriceKey
+恒空——消费方按「exact 即价表精确命中、PriceKey 非空」检查会把显式定价记录
+判成坏账。
+新增 MatchKind 常量 MatchManual（"manual"，根包同步别名），显式定价改标
+MatchManual；PriceKey 文档明确仅价表命中（exact/normalized）时非空。补回归
+测试覆盖显式定价与价表命中两路契约。
+
+### 修复(port)：BackoffCurve.Delay 高 attempt 有界翻倍，修复溢出跌回 Base
+
+旧实现 base*time.Duration(1<<uint(attempt-1)) 在 attempt 较大时位移/乘法
+溢出，已封顶的退避跌回 Base，长重试序列形成密集重试。
+改为逐拍有界翻倍（越过 ceil/2 直接饱和到 ceil），到 Ceil 即停，再进入
+[Ceil, Ceil*(1+ratio)) 软封顶抖动；契约与既有曲线逐拍一致。补回归测试。
+
 ## [v0.28.1] — 2026-12-25
 
 ### 修复(llm)：预算耗尽的错误形态与失败分类收成单源
