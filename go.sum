@@ -87,8 +87,8 @@ github.com/modern-go/reflect2 v1.0.2 h1:xBagoLtFs94CBntxluKeaWgTMpvLxC4ur3nMaC9G
 github.com/modern-go/reflect2 v1.0.2/go.mod h1:yWuevngMOJpCy52FWWMvUC8ws7m/LJsjYzDa0/r8luk=
 github.com/nikolalohinski/gonja v1.5.3 h1:GsA+EEaZDZPGJ8JtpeGN78jidhOlxeJROpqMT9fTj9c=
 github.com/nikolalohinski/gonja v1.5.3/go.mod h1:RmjwxNiXAEqcq1HeK5SSMmqFJvKOfTfXhkJv6YBtPa4=
-github.com/oagentkit/textx v0.17.0 h1:DvnOwJLS2lJT4K/e8VpdS1nMlh8dabGQiuFn/oYZfss=
-github.com/oagentkit/textx v0.17.0/go.mod h1:hy5LiA9oflAQ9ani8d/MW8NwTaU8pyxc4wmXMvlyybk=
+github.com/oagentkit/textx v0.17.1 h1:FnUDU97ii+bHmqHdo+IrEliusAWT/PYyaJ2+7tQMI4s=
+github.com/oagentkit/textx v0.17.1/go.mod h1:f0SHuoyfuAqNbrq6ozbB+LW0NK9x+kcNomQCNjrnaTA=
 github.com/oekit/concurrency v0.55.2 h1:+H3WN9kw0dePe9gXzVU6CmBw7HwqOG+m0ubt6SQkZRs=
 github.com/oekit/concurrency v0.55.2/go.mod h1:y62K1pQ65dGqZieL9/6M4wESH4n6o6h117n8/GC+ZyM=
 github.com/oekit/logx v0.19.1 h1:EavFkIs2b++tuyQp5lcvDwhMWf5NDBEzdGgPMncLg6Y=
