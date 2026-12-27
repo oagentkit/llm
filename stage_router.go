@@ -130,7 +130,7 @@ func (r *StageRouter) UsedTokens() int {
 			continue
 		}
 		acc := bh.BoundBudget()
-		if acc == nil {
+		if isNilValue(acc) {
 			continue
 		}
 		key := accountantKey(acc)

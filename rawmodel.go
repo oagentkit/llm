@@ -182,7 +182,7 @@ func (m *meteredModel) markAccounted(ctx context.Context, telemetry bool) contex
 // Remaining() <= 0 ⇒ 预算耗尽 ⇒ 返回错误，调用方不得再调底层模型。
 func (m *meteredModel) budgetGate() error {
 	b := m.client.Budget
-	if b == nil {
+	if isNilValue(b) {
 		return nil
 	}
 	if b.Remaining() <= 0 {

@@ -107,6 +107,12 @@ type Client struct {
 
 // NewClient 创建 LLM 客户端。
 func NewClient(m model.BaseChatModel, modelName string, budget TokenAccountant) *Client {
+	// typed-nil 与 nil 同口径：Budget 文档承诺「可 nil」（无预算不记账、闸常开）；
+	// 只按接口 != nil 判断会放行 typed-nil，随后 Used/Add/Remaining 在 nil 接收者
+	// 上 panic（与 port.WithBudget llm#328 同判据）。
+	if isNilValue(budget) {
+		budget = nil
+	}
 	return &Client{
 		Model: m, ModelName: modelName, Budget: budget,
 		MaxRetries: 3, BaseDelay: 2 * time.Second, MaxDelay: 30 * time.Second,
@@ -144,14 +150,20 @@ func (c *Client) RawModel() model.BaseChatModel {
 
 // UsedTokens 返回累计消耗 token 数（无预算绑定时返回 0）。
 func (c *Client) UsedTokens() int {
-	if c.Budget != nil {
+	if !isNilValue(c.Budget) {
 		return c.Budget.Used()
 	}
 	return 0
 }
 
 // BoundBudget 返回绑定的预算累计器（可 nil）。BudgetHolder 接口实现。
-func (c *Client) BoundBudget() TokenAccountant { return c.Budget }
+// typed-nil 与 nil 同口径返回 nil，不把会 panic 的壳交给聚合方。
+func (c *Client) BoundBudget() TokenAccountant {
+	if isNilValue(c.Budget) {
+		return nil
+	}
+	return c.Budget
+}
 
 // estimateTokens 无 usage 回传时的 token 估算——textutil.EstTokensCJK 单源
 // （CJK 感知：Han/Kana/全角计 2 单位、tokens≈units/3+1，中文为主的提示词/
@@ -272,7 +284,7 @@ func (c *Client) accountTokens(stage string, in []*schema.Message, out *schema.M
 			})
 		}
 	}
-	if c.Budget != nil {
+	if !isNilValue(c.Budget) {
 		c.Budget.Add(p + comp)
 	}
 }
@@ -313,7 +325,7 @@ func (c *Client) accountFailedTokens(stage string, in []*schema.Message, telemet
 			})
 		}
 	}
-	if c.Budget != nil {
+	if !isNilValue(c.Budget) {
 		c.Budget.Add(p)
 	}
 }
@@ -402,7 +414,7 @@ type retryPolicy struct {
 // port.ErrBudgetExhausted + llm 口径文案），宿主 errors.Is 可编程分流。
 // budget 未绑定时闸常开。
 func (c *Client) budgetGate(stage string) error {
-	if c.Budget == nil || c.Budget.Remaining() > 0 {
+	if isNilValue(c.Budget) || c.Budget.Remaining() > 0 {
 		return nil
 	}
 	return budgetExhausted(stage, c.Budget.Used())

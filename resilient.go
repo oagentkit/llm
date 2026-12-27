@@ -61,7 +61,11 @@ type BudgetHolder interface {
 }
 
 // WithBudget Client 的预算注入：浅拷贝（Client 只含无锁值字段，Budget 指针共享是有意为之）。
+// typed-nil 与 nil 同口径：不绑定预算（与 port.WithBudget llm#328 同一判据）。
 func (c *Client) WithBudget(b TokenAccountant) Generator {
+	if isNilValue(b) {
+		b = nil
+	}
 	c2 := *c
 	c2.Budget = b
 	return &c2
@@ -77,6 +81,9 @@ func (c *Client) WithBudget(b TokenAccountant) Generator {
 // TestResilientWithBudgetCopiesAllFields_Issue131（反射逐字段比对，新增字段
 // 漏抄立即翻红）——改本函数前先跑它。
 func (r *Resilient) WithBudget(b TokenAccountant) Generator {
+	if isNilValue(b) {
+		b = nil // typed-nil 与 nil 同口径：不绑定预算（与 port.WithBudget 同判据）
+	}
 	return &Resilient{
 		chain:      r.chain,
 		cfg:        r.cfg,
@@ -359,14 +366,20 @@ func (r *Resilient) meteredProviderModel(p Provider) model.BaseChatModel {
 
 // UsedTokens Generator 接口实现：返回预算累计消耗。
 func (r *Resilient) UsedTokens() int {
-	if r.Budget != nil {
+	if !isNilValue(r.Budget) {
 		return r.Budget.Used()
 	}
 	return 0
 }
 
 // BoundBudget 返回绑定的预算累计器（可 nil）。BudgetHolder 接口实现。
-func (r *Resilient) BoundBudget() TokenAccountant { return r.Budget }
+// typed-nil 与 nil 同口径返回 nil，不把会 panic 的壳交给聚合方。
+func (r *Resilient) BoundBudget() TokenAccountant {
+	if isNilValue(r.Budget) {
+		return nil
+	}
+	return r.Budget
+}
 
 // Generate 弹性生成：按链序尝试各 Provider，全部失败返回 *AttemptError。
 func (r *Resilient) Generate(ctx context.Context, stage string, msgs []*schema.Message) (*schema.Message, error) {
@@ -412,7 +425,7 @@ func (r *Resilient) walkChain(ctx context.Context, stage string, try func(p Prov
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if r.Budget != nil && r.Budget.Remaining() <= 0 {
+	if !isNilValue(r.Budget) && r.Budget.Remaining() <= 0 {
 		return nil, budgetExhausted(stage, r.Budget.Used())
 	}
 
@@ -441,7 +454,7 @@ func (r *Resilient) walkChain(ctx context.Context, stage string, try func(p Prov
 // skipped=熔断跳过；fatal 非 nil 时调用方应带上已有 attempts 中止（预算耗尽/ctx 取消）。
 func (r *Resilient) stepChain(ctx context.Context, stage string, p Provider, idx int, try func(p Provider) error) (done bool, att *Attempt, skipped bool, fatal error) {
 	// 预算逐 provider 复查：截断记账后本链内仍会继续烧，越早短路越省钱
-	if r.Budget != nil && r.Budget.Remaining() <= 0 {
+	if !isNilValue(r.Budget) && r.Budget.Remaining() <= 0 {
 		return false, nil, false, budgetExhausted(stage, r.Budget.Used())
 	}
 	// 熔断中的模型直接跳过（不记录为 attempt——没真正尝试）
