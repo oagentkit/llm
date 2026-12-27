@@ -39,12 +39,28 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"time"
 
 	"github.com/oagentkit/textx/textutil"
 	"github.com/oekit/pkg/httpjson"
 	"github.com/oekit/pkg/mathx"
 )
+
+// isNilValue 接口值的 nil 判定（含包装在接口里的 typed-nil 指针）：只判
+// c == nil / b == nil 会放行 typed-nil，随后在 Complete / Remaining 上 nil
+// 解引用 panic；typed-nil 与未提供同口径。
+func isNilValue(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Interface, reflect.Func:
+		return rv.IsNil()
+	}
+	return false
+}
 
 // Request 一次窄接口调用的请求。
 //
@@ -164,13 +180,22 @@ func NewChain(opts ...ChainOption) *Chain {
 // WithCompleter 往链上加一环（name 用于熔断分桶与成本记账的模型名）。
 func WithCompleter(name string, c Completer) ChainOption {
 	return func(ch *Chain) {
+		if isNilValue(c) {
+			return // typed-nil 与未提供同口径：不挂空环节（挂了会在 Complete 上 panic）
+		}
 		ch.entries = append(ch.entries, chainEntry{name: name, c: c})
 	}
 }
 
 // WithBudget 绑定任务级预算：预算耗尽时**在调用前**拦下（事后扣减等于没有预算）。
 func WithBudget(b TokenAccountant) ChainOption {
-	return func(c *Chain) { c.budget = b }
+	return func(c *Chain) {
+		if isNilValue(b) {
+			c.budget = nil // typed-nil 与 nil 同口径：不绑定预算
+			return
+		}
+		c.budget = b
+	}
 }
 
 // WithTracker 绑定成本追踪器：每次调用按价表计价并记账。
