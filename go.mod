@@ -7,9 +7,9 @@ require (
 	github.com/cloudwego/eino-ext/components/model/openai v0.1.13
 	github.com/meguminnnnnnnnn/go-openai v0.1.6
 	github.com/oagentkit/textx v0.17.1
-	github.com/oekit/concurrency v0.55.3
-	github.com/oekit/logx v0.19.2
-	github.com/oekit/pkg v0.93.1
+	github.com/oekit/concurrency v0.55.4
+	github.com/oekit/logx v0.19.3
+	github.com/oekit/pkg v0.93.2
 	go.opentelemetry.io/otel v1.48.0
 	go.opentelemetry.io/otel/sdk v1.48.0
 	go.opentelemetry.io/otel/trace v1.48.0
