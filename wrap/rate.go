@@ -8,6 +8,7 @@ package wrap
 import (
 	"context"
 	"errors"
+	"reflect"
 
 	"github.com/cloudwego/eino/components"
 	einomodel "github.com/cloudwego/eino/components/model"
@@ -34,12 +35,27 @@ func (m *RateModel) IsCallbacksEnabled() bool {
 
 var _ components.Checker = (*RateModel)(nil)
 
-// NewRateModel 包装 inner；limiter 为 nil 时返回原对象（零开销直通）。
+// NewRateModel 包装 inner；limiter 为 nil 或 typed-nil 时返回原对象（零开销直通）。
 func NewRateModel(inner einomodel.BaseChatModel, limiter llm.Waiter) einomodel.BaseChatModel {
-	if limiter == nil {
+	if isNilWaiter(limiter) {
 		return inner
 	}
 	return &RateModel{BaseChatModel: inner, Limiter: limiter}
+}
+
+// isNilWaiter 报告限速器是否为 nil 或 typed-nil（接口非 nil、持有 nil 指针）：
+// 只判 `== nil` 会把 typed-nil 当已配置，随后 Wait 在 nil 接收者上 panic
+// （同族判据见 port/port.go 的 isNilValue，llm#332）。
+func isNilWaiter(w llm.Waiter) bool {
+	if w == nil {
+		return true
+	}
+	rv := reflect.ValueOf(w)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Interface, reflect.Func:
+		return rv.IsNil()
+	}
+	return false
 }
 
 func (m *RateModel) Generate(ctx context.Context, input []*schema.Message, opts ...einomodel.Option) (*schema.Message, error) {
@@ -57,7 +73,7 @@ func (m *RateModel) Stream(ctx context.Context, input []*schema.Message, opts ..
 }
 
 func (m *RateModel) wait(ctx context.Context) error {
-	if m.Limiter == nil {
+	if isNilWaiter(m.Limiter) {
 		return nil
 	}
 	return m.Limiter.Wait(ctx)
